@@ -10,6 +10,7 @@ live in the appendix of each research report under `docs/research/`.
 | MCP spec (latest, 2026-07-28) | https://modelcontextprotocol.io/specification/latest | Protocol shape, stateless core |
 | MCP 2026-07-28 release post | https://blog.modelcontextprotocol.io/posts/2026-07-28/ | Breaking changes, deprecations, auth direction |
 | MCP security best practices | https://modelcontextprotocol.io/specification/2025-11-25/basic/security_best_practices | Threat model (token passthrough, confused deputy, SSRF) |
+| MCP tools spec (2026-07-28) | https://modelcontextprotocol.io/specification/2026-07-28/server/tools | Tool annotations are untrusted; `isError` result semantics |
 | SEP-414 (trace context in `_meta`) | https://modelcontextprotocol.io/community/seps/414-request-meta | `traceparent` propagation |
 | OTel MCP semantic conventions | https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/mcp.md | Span/metric names we emit |
 | MCP SDK tiers | https://modelcontextprotocol.io/community/sdk-tiers | Rust SDK tier status |
@@ -21,6 +22,8 @@ live in the appendix of each research report under `docs/research/`.
 | rmcp (official MCP SDK) | https://crates.io/crates/rmcp | 3.14.0, Apache-2.0, MSRV 1.88 |
 | rust-sdk | https://github.com/modelcontextprotocol/rust-sdk | Source + examples |
 | ratatui | https://docs.rs/ratatui | TUI, `TestBackend` for tests |
+| tiktoken-rs | https://docs.rs/tiktoken-rs | `o200k_base` + `cl100k_base` token estimates |
+| notify | https://docs.rs/notify | TUI live-tail file watching (native + polling) |
 | clap | https://crates.io/crates/clap | CLI |
 | tokio | https://crates.io/crates/tokio | Async runtime |
 | rusqlite | https://crates.io/crates/rusqlite | Bundled SQLite storage |
@@ -81,6 +84,11 @@ Most load-bearing for the design:
 | tokio-process-tools (Windows Job Object) | https://github.com/lpotthast/tokio-process-tools |
 | MCP tool annotations (risk vocabulary) | https://blog.modelcontextprotocol.io/posts/2026-03-16-tool-annotations/ |
 | mcp-cassette (record/replay pattern) | https://mcpcassette.dev/ |
+| mcporter (strict record/replay) | https://mcporter.sh/record-replay.html |
+| mcp-context-cost token methodology | https://athakur3.github.io/mcp-context-cost/METHODOLOGY.html |
+| SARIF 2.1.0 (CI results format) | https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html |
+| JUnit XML common format | https://github.com/sembi-oss/junitxml |
+| k6 thresholds (metric budgets) | https://grafana.com/docs/k6/latest/using-k6/thresholds/ |
 
 ## 7. Industry statements
 
