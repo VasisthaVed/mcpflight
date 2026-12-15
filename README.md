@@ -49,7 +49,7 @@ cargo install --path .
 #   }
 
 mcpflight stats    # latency, error rates, context tax across all captured sessions
-mcpflight tui      # live timeline, per server / per tool
+mcpflight tui      # timeline viewer, per server / per tool
 ```
 
 > End-to-end today: `cargo test` wraps the bundled `fake-server` fixture and
@@ -61,7 +61,8 @@ mcpflight tui      # live timeline, per server / per tool
 |---|---|
 | `mcpflight wrap [--server-name N] -- <server command>` | Transparent per-server capture shim |
 | `mcpflight stats [session]` | p50/p95 latency, error rate, context tax |
-| `mcpflight tui [session]` | Live multi-session timeline in the terminal |
+| `mcpflight tui [session]` | Multi-session timeline in the terminal |
+| `mcpflight audit [session]` | Anomaly tripwires: manifest drift, suspicious tools, loops… |
 | `mcpflight replay <session>` | **Safe mock replay** — the recording stands in for the server; upstream never runs |
 | `mcpflight verify --live <session>` | Opt-in live re-fire to detect stale recordings (gated) |
 | `mcpflight export <session>` | Portable JSONL traces |

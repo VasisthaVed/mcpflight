@@ -13,15 +13,16 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Newline-delimited JSON-RPC frame parser (`src/frame/`) with pairing-ready metadata:
   kind, method, rpc id, resultType (MRTR), error code, tool `isError`, tool name.
 - `fake-server` MCP test fixture binary (initialize/discover, tools/list, tools/call echo, ping).
-- CLI skeleton with the full v0 command surface (`wrap`, `stats`, `tui`, `replay`, `verify`,
-  `export`, `sessions`, `doctor`); commands report their phase until implemented.
+- CLI with the full v0 command surface (`wrap`, `stats`, `tui`, `replay`, `verify`,
+  `export`, `sessions`, `audit`, `doctor`).
 - **P1 capture**: per-server `wrap` shim (byte-faithful relay, bounded recorder channel with
   drop counting, per-session SQLite stores, request/response pairing + latency, handshake
   metadata, `tools/list` manifest snapshots, secret redaction by default, JSONL export).
 - **P2 stats/TUI**: per-session and fleet statistics, context-tax report
   (`o200k_base` estimates from captured tool definitions), terminal timeline.
 - **P3 replay/verify**: strict mock replay (recording serves as the server; upstream never
-  contacted) and gated live verify (annotation-filtered, `--live` required).
+  contacted), replay CI gates (`--fail-on-error`, `--max-latency-ms <N>`), and gated live
+  verify (annotation-filtered, `--live` required).
 - **P4 OTel**: MCP semantic-convention span mapping, JSON export, OTLP/HTTP push.
 - **P5 audit**: manifest-drift, suspicious-description, mismatch, read-then-send, loop,
   bounds, unknown-tool, sequence-violation, semantic-inconsistency, post-success-failure,
@@ -30,7 +31,17 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **P6 prep**: tag-driven release workflow (Linux/Windows/macOS binaries), getting-started
   guide, threat model, launch checklist. Publishing pending GitHub/crates.io accounts.
 - Research-backed design set: market/industry/engineering/papers/paper-trail studies,
-  architecture (HLD+LLD), design language, human + agent plans, decision log (D-001..D-016).
+  architecture (HLD+LLD), design language, human + agent plans, decision log (D-001..D-026).
+
+### Fixed
+
+- 2026-12-15 hardening (ledger F-01..F-11): redaction no longer destroys ordinary words or
+  schema structure; the relay forwards non-UTF-8 bytes verbatim and parses off the forward
+  path; manifest snapshots dedupe on one canonical form; replay matches semantically
+  (`_meta`, handshake `clientInfo`, redacted-argument wildcards) and anchors notifications
+  correctly; verify compares redaction-aware and bounds upstream shutdown; Ctrl-C drains and
+  commits the recorder; process trees are terminated as a tree (Job Object / process group);
+  readers open stores read-only; OTLP pushes are time-bounded.
 
 ### Notes
 

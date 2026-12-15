@@ -124,6 +124,14 @@ fn wrap_captures_then_stats_and_replay() {
         "sessions: {stdout}"
     );
     assert!(stdout.contains("\"frames\": 7"), "sessions: {stdout}");
+    assert!(
+        stdout.contains("\"ended\": true"),
+        "wrap must record the session end even though readers open read-only: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"dropped_records\": 0"),
+        "sessions must surface the drop counter: {stdout}"
+    );
 
     // stats --json reports the context tax from the captured tools/list.
     let out = Command::new(mcpflight)
@@ -140,6 +148,10 @@ fn wrap_captures_then_stats_and_replay() {
     assert!(stdout.contains("\"tool_calls\": 1"), "stats: {stdout}");
     assert!(stdout.contains("context_tax"), "stats: {stdout}");
     assert!(stdout.contains("o200k_base"), "stats: {stdout}");
+    assert!(
+        stdout.contains("\"dropped_records\": 0"),
+        "stats must surface the drop counter: {stdout}"
+    );
 
     // Mock replay answers tools/list without any upstream server.
     let mut replay = Command::new(mcpflight)
@@ -167,6 +179,43 @@ fn wrap_captures_then_stats_and_replay() {
     assert!(status.success());
     assert!(rout.contains("\"id\":42"), "replay resp: {rout}");
     assert!(rout.contains("\"echo\""), "replay resp: {rout}");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn wrap_exits_when_server_dies_with_stdin_still_open() {
+    let home = unique_home("early-exit");
+    let mcpflight = env!("CARGO_BIN_EXE_mcpflight");
+
+    // The wrapped server is `mcpflight --help`: it exits immediately. The
+    // client side (our stdin) stays open on purpose - joining the stdin pump
+    // before waiting for the child used to hang wrap forever.
+    let mut child = Command::new(mcpflight)
+        .env("MCPFLIGHT_HOME", &home)
+        .args(["wrap", "--server-name", "early", "--", mcpflight, "--help"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mcpflight wrap");
+
+    // `child.stdin` is never taken or dropped, so wrap's stdin sees no EOF.
+    let status = wait_exit(&mut child, 10);
+    assert!(status.success(), "wrap exit: {status}");
+
+    // The detach path must still finish the recording.
+    let out = Command::new(mcpflight)
+        .env("MCPFLIGHT_HOME", &home)
+        .args(["sessions", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("\"ended\": true"),
+        "session must be finished even when stdin never closed: {stdout}"
+    );
 
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::frame::{Direction, Frame, FrameKind};
 
@@ -40,6 +40,8 @@ pub struct SessionRow {
     pub server_info: Option<String>,
     /// Redacted argv of the wrapped server command.
     pub command: String,
+    /// Records the recorder had to drop because its channel was full.
+    pub dropped_records: i64,
 }
 
 /// One row of the `frames` table.
@@ -90,7 +92,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     protocol_version TEXT,
     client_info      TEXT,
     server_info      TEXT,
-    command          TEXT NOT NULL
+    command          TEXT NOT NULL,
+    dropped_records  INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS frames (
@@ -138,12 +141,18 @@ impl Store {
         }
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Store { conn })
     }
 
-    /// Open an existing store read-only style (still WAL-safe pragmas).
+    /// Open an existing store read-only (readers must never mutate a session
+    /// file; WAL databases need the writer's `-shm` file, which is present
+    /// while a session is live and checkpoints away on close).
     pub fn open_existing(path: &Path) -> Result<Store> {
-        let conn = Connection::open(path)?;
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         Ok(Store { conn })
     }
@@ -180,6 +189,20 @@ impl Store {
         self.conn.execute(
             "UPDATE sessions SET ended_at_us = ?1 WHERE id = ?2",
             params![ended_at_us, session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Mark a session ended and persist its dropped-record count.
+    pub fn finish_session(
+        &self,
+        session_id: i64,
+        ended_at_us: i64,
+        dropped_records: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET ended_at_us = ?1, dropped_records = ?2 WHERE id = ?3",
+            params![ended_at_us, dropped_records, session_id],
         )?;
         Ok(())
     }
@@ -292,11 +315,13 @@ impl Store {
 
     /// All session rows in this file (normally exactly one).
     pub fn list_sessions(&self) -> Result<Vec<SessionRow>> {
-        let mut stmt = self.conn.prepare(
+        let sql = format!(
             "SELECT id, uid, server_name, started_at_us, ended_at_us, transport,
-                    protocol_version, client_info, server_info, command
+                    protocol_version, client_info, server_info, command, {}
              FROM sessions ORDER BY started_at_us",
-        )?;
+            dropped_records_expr(&self.conn)
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], row_to_session)?;
         let mut out = Vec::new();
         for r in rows {
@@ -307,15 +332,15 @@ impl Store {
 
     /// Find a session by uid in this file.
     pub fn session_by_uid(&self, uid: &str) -> Result<Option<SessionRow>> {
+        let sql = format!(
+            "SELECT id, uid, server_name, started_at_us, ended_at_us, transport,
+                    protocol_version, client_info, server_info, command, {}
+             FROM sessions WHERE uid = ?1",
+            dropped_records_expr(&self.conn)
+        );
         let row = self
             .conn
-            .query_row(
-                "SELECT id, uid, server_name, started_at_us, ended_at_us, transport,
-                        protocol_version, client_info, server_info, command
-                 FROM sessions WHERE uid = ?1",
-                params![uid],
-                row_to_session,
-            )
+            .query_row(&sql, params![uid], row_to_session)
             .optional()?;
         Ok(row)
     }
@@ -388,6 +413,43 @@ impl Store {
     }
 }
 
+/// Bring a database written by an older build up to the current schema.
+/// New files already have every column (the `CREATE TABLE IF NOT EXISTS`
+/// above is a no-op for them); old files get the additive columns here.
+fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    if !has_column(conn, "sessions", "dropped_records")? {
+        conn.execute_batch(
+            "ALTER TABLE sessions ADD COLUMN dropped_records INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether `table` has a column named `column` (`table` is always an
+/// internal constant, never user input).
+fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// SELECT expression for `dropped_records`. Readers open old files
+/// read-only (D-023) and cannot run the migration, so a missing column
+/// reads as zero instead of failing the query.
+fn dropped_records_expr(conn: &Connection) -> &'static str {
+    if has_column(conn, "sessions", "dropped_records").unwrap_or(false) {
+        "dropped_records"
+    } else {
+        "0 AS dropped_records"
+    }
+}
+
 fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
     Ok(SessionRow {
         id: row.get(0)?,
@@ -400,6 +462,7 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         client_info: row.get(7)?,
         server_info: row.get(8)?,
         command: row.get(9)?,
+        dropped_records: row.get(10)?,
     })
 }
 
@@ -528,6 +591,7 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].uid, "echo-123");
         assert_eq!(sessions[0].ended_at_us, Some(2000));
+        assert_eq!(sessions[0].dropped_records, 0);
 
         let frames = store.load_frames(sid).unwrap();
         assert_eq!(frames.len(), 1);
@@ -538,5 +602,63 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(dir.join("roundtrip.db-wal"));
         let _ = std::fs::remove_file(dir.join("roundtrip.db-shm"));
+    }
+
+    #[test]
+    fn migrates_old_sessions_table_and_persists_dropped_records() {
+        let dir =
+            std::env::temp_dir().join(format!("mcpflight-test-{}-migrate", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.db");
+        let _ = std::fs::remove_file(&path);
+
+        // A sessions table written by the previous schema (no dropped_records).
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                    id               INTEGER PRIMARY KEY,
+                    uid              TEXT NOT NULL UNIQUE,
+                    server_name      TEXT NOT NULL,
+                    started_at_us    INTEGER NOT NULL,
+                    ended_at_us      INTEGER,
+                    transport        TEXT NOT NULL,
+                    protocol_version TEXT,
+                    client_info      TEXT,
+                    server_info      TEXT,
+                    command          TEXT NOT NULL
+                );
+                INSERT INTO sessions (uid, server_name, started_at_us, transport, command)
+                VALUES ('old-1', 'old', 1, 'stdio', 'fake');",
+            )
+            .unwrap();
+        }
+
+        // Readers open old files read-only and must not fail on the missing
+        // column (they report zero).
+        let reader = Store::open_existing(&path).unwrap();
+        assert_eq!(
+            reader
+                .session_by_uid("old-1")
+                .unwrap()
+                .unwrap()
+                .dropped_records,
+            0
+        );
+        drop(reader);
+
+        // The writer migrates in place and can persist the counter.
+        let store = Store::open(&path).unwrap();
+        let row = store.session_by_uid("old-1").unwrap().unwrap();
+        assert_eq!(row.dropped_records, 0);
+        store.finish_session(row.id, 2, 7).unwrap();
+        let row = store.session_by_uid("old-1").unwrap().unwrap();
+        assert_eq!(row.ended_at_us, Some(2));
+        assert_eq!(row.dropped_records, 7);
+        drop(store);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(dir.join("old.db-wal"));
+        let _ = std::fs::remove_file(dir.join("old.db-shm"));
     }
 }

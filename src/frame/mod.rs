@@ -75,8 +75,10 @@ impl RpcId {
     }
 }
 
-/// One captured frame. `raw` is the exact line as seen on the wire, minus the
-/// trailing newline, so recordings are byte-faithful.
+/// One captured frame. `raw` is the captured line with the trailing newline
+/// stripped: exact wire bytes when the capture policy is `off`/`full`, and the
+/// redacted, re-serialized copy under the default `redacted` policy. The
+/// *forwarded* stream is always byte-faithful; this is the recorded copy.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
     /// Traveling direction relative to the proxy.
@@ -125,6 +127,44 @@ impl Frame {
             // Unparseable input is still captured, as an Invalid frame:
             // a recorder must never drop evidence of garbage on the wire.
             Err(_) => Some(base),
+        }
+    }
+
+    /// Parse one line from raw wire bytes.
+    ///
+    /// Valid UTF-8 delegates to [`Frame::parse`]. Invalid UTF-8 is still
+    /// recorded, never dropped: it yields an [`FrameKind::Invalid`] frame whose
+    /// `raw` is the lossy UTF-8 rendering and whose `payload_bytes` is the
+    /// original byte length (the lossy rendering's length would misreport what
+    /// was actually on the wire). Empty or whitespace-only input returns `None`,
+    /// matching [`Frame::parse`].
+    pub fn parse_bytes(direction: Direction, bytes: &[u8]) -> Option<Frame> {
+        match std::str::from_utf8(bytes) {
+            Ok(line) => Frame::parse(direction, line),
+            Err(_) => {
+                // Strip the line terminator the same way `parse` does, then
+                // record the rest lossily with its true byte count.
+                let mut end = bytes.len();
+                while end > 0 && matches!(bytes[end - 1], b'\r' | b'\n') {
+                    end -= 1;
+                }
+                let raw_bytes = &bytes[..end];
+                let raw = String::from_utf8_lossy(raw_bytes);
+                if raw.trim().is_empty() {
+                    return None;
+                }
+                Some(Frame {
+                    direction,
+                    kind: FrameKind::Invalid,
+                    method: None,
+                    rpc_id: None,
+                    raw: raw.into_owned(),
+                    payload_bytes: raw_bytes.len(),
+                    result_type: None,
+                    error_code: None,
+                    tool_is_error: false,
+                })
+            }
         }
     }
 
@@ -262,6 +302,39 @@ mod tests {
     fn empty_lines_are_skipped() {
         assert!(Frame::parse(Direction::ClientToServer, "").is_none());
         assert!(Frame::parse(Direction::ClientToServer, "   \r\n").is_none());
+    }
+
+    #[test]
+    fn non_utf8_bytes_are_recorded_not_rejected() {
+        // Invalid UTF-8 must still become a frame: capture never drops garbage.
+        let bytes: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"\xff\xfe\"}\r\n";
+        let f = Frame::parse_bytes(Direction::ServerToClient, bytes).expect("frame expected");
+        assert_eq!(f.kind, FrameKind::Invalid);
+        assert_eq!(f.direction, Direction::ServerToClient);
+        // Original byte length minus the CRLF terminator - not the length of
+        // the lossy rendering (replacement chars are 3 bytes each).
+        assert_eq!(f.payload_bytes, bytes.len() - 2);
+        assert!(
+            f.raw.contains('\u{FFFD}'),
+            "raw must be the lossy rendering: {:?}",
+            f.raw
+        );
+    }
+
+    #[test]
+    fn final_line_without_trailing_newline_parses() {
+        let bytes = br#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#;
+        let f = Frame::parse_bytes(Direction::ClientToServer, bytes).expect("frame expected");
+        assert_eq!(f.kind, FrameKind::Request);
+        assert_eq!(f.method.as_deref(), Some("ping"));
+        assert_eq!(f.payload_bytes, bytes.len());
+    }
+
+    #[test]
+    fn parse_bytes_skips_empty_and_whitespace_lines() {
+        assert!(Frame::parse_bytes(Direction::ClientToServer, b"").is_none());
+        assert!(Frame::parse_bytes(Direction::ClientToServer, b"\r\n").is_none());
+        assert!(Frame::parse_bytes(Direction::ClientToServer, b"   ").is_none());
     }
 
     #[test]

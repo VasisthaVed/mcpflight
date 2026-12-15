@@ -169,6 +169,7 @@ Deterministic by design: the tool boundary is replayed, not the model.
 
 ### 2.8 Config precedence
 
+Planned precedence (not implemented yet - v0 reads `MCPFLIGHT_HOME` only):
 `--flags` > env `MCPFLIGHT_*` > project `./mcpflight.toml` > user `~/.mcpflight/config.toml`
 > defaults.
 

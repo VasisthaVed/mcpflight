@@ -9,7 +9,8 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -85,11 +86,15 @@ pub fn spans_for_session(loaded: &LoadedSession) -> Vec<Value> {
             attrs.push(attr_string("error.type", "tool_error"));
         }
 
+        // SPAN_KIND_SERVER for requests the server sent to the client
+        // (e.g. sampling/roots), SPAN_KIND_CLIENT for client-initiated ones.
+        let kind = if f.direction == "s2c" { 2 } else { 3 };
+
         spans.push(json!({
             "traceId": trace_id,
             "spanId": span_id,
             "name": span_name,
-            "kind": 3, // SPAN_KIND_CLIENT
+            "kind": kind,
             "startTimeUnixNano": start_ns.to_string(),
             "endTimeUnixNano": end_ns.to_string(),
             "attributes": attrs,
@@ -116,6 +121,28 @@ pub fn otlp_payload(loaded: &LoadedSession) -> Value {
     })
 }
 
+/// Timeout for establishing the collector connection.
+const OTLP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Timeout for reading the collector response / writing the payload.
+const OTLP_IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Resolve `host:port` and connect with a bounded timeout, trying every
+/// resolved address (IPv6 and IPv4) so a loopback collector is found either way.
+fn connect_with_timeout(host_port: &str) -> Result<TcpStream> {
+    let addrs = host_port.to_socket_addrs()?;
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, OTLP_CONNECT_TIMEOUT) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    match last_err {
+        Some(e) => Err(e.into()),
+        None => Err(format!("OTLP endpoint resolved to no addresses: {host_port}").into()),
+    }
+}
+
 /// POST an OTLP JSON payload to a collector endpoint over plain HTTP.
 /// Accepts `host:port`, `http://host:port`, or `http://host:port/path`.
 /// HTTPS is rejected explicitly (no TLS stack by design in v0).
@@ -126,7 +153,9 @@ pub fn post_otlp(endpoint: &str, payload: &Value) -> Result<()> {
         "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let mut stream = TcpStream::connect(&host_port)?;
+    let mut stream = connect_with_timeout(&host_port)?;
+    stream.set_write_timeout(Some(OTLP_IO_TIMEOUT))?;
+    stream.set_read_timeout(Some(OTLP_IO_TIMEOUT))?;
     stream.write_all(request.as_bytes())?;
     let mut response = String::new();
     let _ = stream.read_to_string(&mut response);
@@ -168,8 +197,9 @@ pub fn default_out_name(loaded: &LoadedSession, format: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::Frame;
     use crate::stats::LoadedSession;
-    use crate::store::{FrameRow, SessionRow};
+    use crate::store::{FrameRow, SessionRow, direction_from_str, kind_str};
 
     fn loaded() -> LoadedSession {
         let session = SessionRow {
@@ -183,6 +213,7 @@ mod tests {
             client_info: None,
             server_info: None,
             command: "fake-server".into(),
+            dropped_records: 0,
         };
         let mk = |rowid: i64,
                   kind: &str,
@@ -265,6 +296,103 @@ mod tests {
         assert!(out.ends_with('\n'));
     }
 
+    /// One stored frame row with every field the round-trip cares about set
+    /// explicitly (direction, kind, method, rpc_id, raw).
+    fn stored(
+        rowid: i64,
+        direction: &str,
+        kind: &str,
+        method: Option<&str>,
+        rpc_id: Option<&str>,
+        raw: &str,
+    ) -> FrameRow {
+        FrameRow {
+            rowid,
+            session_id: 1,
+            seq: rowid - 1,
+            ts_us: rowid * 1000,
+            direction: direction.into(),
+            kind: kind.into(),
+            method: method.map(str::to_string),
+            rpc_id: rpc_id.map(str::to_string),
+            request_id: None,
+            latency_us: None,
+            result_type: None,
+            is_error: kind == "error",
+            error_code: None,
+            payload_bytes: raw.len() as i64,
+            raw: raw.into(),
+        }
+    }
+
+    #[test]
+    fn jsonl_export_roundtrips_into_identical_frames() {
+        // The stored `raw` is the redacted/normalized capture copy the recorder
+        // persisted - not the original wire bytes (secrets are already
+        // `[REDACTED]`). This test therefore round-trips the *recording*: every
+        // exported line must re-parse into the same frame the store holds, so a
+        // transcript can be replayed or re-analyzed faithfully. It makes no
+        // claim of byte-identity with the pre-redaction traffic.
+        let mut l = loaded();
+        l.frames = vec![
+            stored(
+                1,
+                "c2s",
+                "request",
+                Some("tools/list"),
+                Some("1"),
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            ),
+            stored(
+                2,
+                "c2s",
+                "notification",
+                Some("notifications/initialized"),
+                None,
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            ),
+            stored(
+                3,
+                "s2c",
+                "response",
+                None,
+                Some("1"),
+                r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo","description":"[REDACTED]"}]}}"#,
+            ),
+            stored(
+                4,
+                "s2c",
+                "error",
+                None,
+                Some("2"),
+                r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"method not found"}}"#,
+            ),
+            stored(5, "c2s", "invalid", None, None, "not json at all"),
+        ];
+
+        let out = export_jsonl(&l);
+
+        // Exactly one newline per frame, and no blank trailing line.
+        assert!(out.ends_with('\n'), "output must end with a newline");
+        assert!(!out.ends_with("\n\n"), "no blank line after the last frame");
+        assert_eq!(out.matches('\n').count(), l.frames.len());
+
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), l.frames.len(), "one line per frame");
+        for (row, line) in l.frames.iter().zip(lines) {
+            let parsed = Frame::parse(direction_from_str(&row.direction), line)
+                .expect("every stored frame must re-parse");
+            assert_eq!(parsed.raw, row.raw, "raw must round-trip");
+            assert_eq!(kind_str(parsed.kind), row.kind, "kind must round-trip");
+            assert_eq!(parsed.method, row.method, "method must round-trip");
+            assert_eq!(
+                parsed.rpc_id.as_ref().map(|id| id.as_text()),
+                row.rpc_id,
+                "rpc_id must round-trip"
+            );
+        }
+    }
+
     #[test]
     fn spans_carry_semconv_attributes() {
         let l = loaded();
@@ -288,6 +416,36 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn span_kind_is_server_for_s2c_requests() {
+        let mut l = loaded();
+        l.frames.push(FrameRow {
+            rowid: 5,
+            session_id: 1,
+            seq: 4,
+            ts_us: 5000,
+            direction: "s2c".into(),
+            kind: "request".into(),
+            method: Some("sampling/createMessage".into()),
+            rpc_id: Some("srv-1".into()),
+            request_id: None,
+            latency_us: None,
+            result_type: None,
+            is_error: false,
+            error_code: None,
+            payload_bytes: 56,
+            raw: r#"{"jsonrpc":"2.0","id":"srv-1","method":"sampling/createMessage"}"#.into(),
+        });
+        let spans = spans_for_session(&l);
+        assert_eq!(spans.len(), 3);
+        // Client->server requests are CLIENT spans (3) ...
+        assert_eq!(spans[0]["kind"], 3);
+        assert_eq!(spans[1]["kind"], 3);
+        // ... server->client requests are SERVER spans (2).
+        assert_eq!(spans[2]["kind"], 2);
+        assert_eq!(spans[2]["name"], "sampling/createMessage");
     }
 
     #[test]

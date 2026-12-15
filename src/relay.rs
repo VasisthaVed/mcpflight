@@ -7,17 +7,17 @@
 //! `BEGIN IMMEDIATE` transactions, pairs requests/responses, captures
 //! `tools/list` manifests, and harvests handshake metadata.
 //!
-//! Shutdown: client stdin EOF → child stdin closes → wait (5s) → kill.
-//! Known limitation: `Child::kill` signals the direct child only; whole-tree
-//! Job Object termination is the P1-1 spike follow-up (see research 06 Q6).
+//! Shutdown: client stdin EOF → child stdin closes → wait (5s) → terminate.
+//! Termination goes through [`crate::tree::ProcessTree`] (Job Object on
+//! Windows, process group on Unix), so helpers the server spawned die with it.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::time::{Duration, Instant};
 
 use rusqlite::params;
 use serde_json::Value;
@@ -27,12 +27,17 @@ use crate::frame::{Direction, Frame, FrameKind};
 use crate::redact::{RedactPolicy, redact_line, scrub_text};
 use crate::stats::estimate_tokens;
 use crate::store::{Result, Store, now_us, sha256_hex};
+use crate::tree::ProcessTree;
 
 /// One recorded copy of a forwarded line.
+///
+/// Carries the raw line bytes, not a parsed frame: parsing happens on the
+/// recorder/writer thread so it can never slow the forwarding path.
 pub struct RecItem {
     pub ts_us: i64,
     pub direction: Direction,
-    pub frame: Frame,
+    /// Raw line as forwarded, including its trailing newline when present.
+    pub line: Vec<u8>,
 }
 
 /// Options for one `wrap` invocation.
@@ -141,7 +146,10 @@ impl Recorder {
     }
 
     fn process_one(&mut self, item: &RecItem) -> Result<()> {
-        let frame = &item.frame;
+        // Parsing lives here, on the recorder side - never on the pump thread.
+        let Some(frame) = Frame::parse_bytes(item.direction, &item.line) else {
+            return Ok(());
+        };
         let stored_raw = redact_line(&frame.raw, self.policy);
         let seq = self.seq;
         self.seq += 1;
@@ -200,13 +208,12 @@ impl Recorder {
             _ => {}
         }
 
-        self.capture_metadata(item);
-        self.capture_manifest(item);
+        self.capture_metadata(&frame);
+        self.capture_manifest(&frame, item.ts_us);
         Ok(())
     }
 
-    fn capture_metadata(&self, item: &RecItem) {
-        let frame = &item.frame;
+    fn capture_metadata(&self, frame: &Frame) {
         let Ok(value) = serde_json::from_str::<Value>(&frame.raw) else {
             return;
         };
@@ -242,89 +249,134 @@ impl Recorder {
         }
     }
 
-    fn capture_manifest(&mut self, item: &RecItem) {
-        let frame = &item.frame;
-        if frame.direction != Direction::ServerToClient || frame.kind != FrameKind::Response {
-            return;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(&frame.raw) else {
-            return;
-        };
-        let Some(tools) = value
-            .get("result")
-            .and_then(|r| r.get("tools"))
-            .and_then(Value::as_array)
-        else {
+    /// Close out the session: mark it ended and persist the drop counter.
+    /// Called exactly once by the writer thread, which owns the store.
+    pub fn finish(&mut self, ended_at_us: i64, dropped_records: i64) -> Result<()> {
+        self.store
+            .finish_session(self.session_id, ended_at_us, dropped_records)
+    }
+
+    fn capture_manifest(&mut self, frame: &Frame, ts_us: i64) {
+        let Some((hash, canonical, est)) = manifest_snapshot(frame, self.policy) else {
             return;
         };
-        // Canonical form: compact JSON (serde_json default map sorts keys).
-        let canonical = redact_line(&Value::Array(tools.clone()).to_string(), self.policy);
-        let hash = sha256_hex(&canonical);
         if self.last_manifest_hash.as_deref() == Some(hash.as_str()) {
             return;
         }
-        let est = estimate_tokens(&canonical) as i64;
         let inserted = self.store.conn().execute(
             "INSERT INTO manifests (session_id, ts_us, hash, canonical, est_tokens)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![self.session_id, item.ts_us, hash, canonical, est],
+            params![self.session_id, ts_us, hash, canonical, est],
         );
         if inserted.is_ok() {
-            self.last_manifest_hash = Some(hash.to_string());
+            self.last_manifest_hash = Some(hash);
         }
-    }
-
-    /// Record the last manifest hash after a batch (keeps `&self` helpers
-    /// simple while still deduplicating consecutive identical manifests).
-    pub fn note_manifest_hash(&mut self, hash: &str) {
-        self.last_manifest_hash = Some(hash.to_string());
-    }
-
-    pub fn last_manifest_hash(&self) -> Option<&str> {
-        self.last_manifest_hash.as_deref()
     }
 }
 
-/// Update the recorder's manifest-dedup state from a server response.
-/// Returns the canonical manifest JSON when a new manifest was stored.
-fn manifest_of(item: &RecItem) -> Option<(String, String)> {
-    let frame = &item.frame;
+/// Canonical snapshot of a `tools/list` response: the redacted compact JSON of
+/// the tools array, its hash (the manifest dedup key) and its token estimate.
+/// Returns `None` for frames that are not server responses carrying tools.
+///
+/// This is the only canonicalization path for manifests - the stored hash and
+/// the dedup hash are the same value by construction.
+fn manifest_snapshot(frame: &Frame, policy: RedactPolicy) -> Option<(String, String, i64)> {
     if frame.direction != Direction::ServerToClient || frame.kind != FrameKind::Response {
         return None;
     }
     let value: Value = serde_json::from_str(&frame.raw).ok()?;
     let tools = value.get("result")?.get("tools")?.as_array()?;
-    let canonical = Value::Array(tools.clone()).to_string();
-    Some((sha256_hex(&canonical), canonical))
+    // Canonical form: compact JSON (serde_json default map sorts keys).
+    let canonical = redact_line(&Value::Array(tools.clone()).to_string(), policy);
+    let hash = sha256_hex(&canonical);
+    let est_tokens = estimate_tokens(&canonical) as i64;
+    Some((hash, canonical, est_tokens))
 }
 
+/// How the writer stopped: channel closed after a normal EOF, or the
+/// shutdown flag fired (Ctrl-C).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriterExit {
+    Eof,
+    Interrupted,
+}
+
+/// How often the writer wakes up to check the shutdown flag while idle.
+const WRITER_POLL: Duration = Duration::from_millis(50);
+/// Maximum frames committed in one transaction.
+const BATCH_MAX: usize = 256;
+
 /// Writer thread body: drain the channel into the recorder, in batches.
-fn writer_loop(rx: Receiver<RecItem>, mut recorder: Recorder) {
-    while let Ok(first) = rx.recv() {
-        let mut batch = vec![first];
-        while batch.len() < 256 {
-            match rx.try_recv() {
-                Ok(item) => batch.push(item),
-                Err(_) => break,
+///
+/// It polls the shutdown flag between batches (`recv_timeout`, not `recv`), so
+/// a Ctrl-C drains what is queued, commits it, marks the session ended, and
+/// persists the drop counter before the process exits (ARCHITECTURE §2.5).
+fn writer_loop(
+    rx: Receiver<RecItem>,
+    mut recorder: Recorder,
+    shutdown: Arc<AtomicBool>,
+    dropped: Arc<AtomicUsize>,
+) -> WriterExit {
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            drain_remaining(&rx, &mut recorder);
+            finish(&mut recorder, &dropped);
+            return WriterExit::Interrupted;
+        }
+        match rx.recv_timeout(WRITER_POLL) {
+            Ok(first) => {
+                let mut batch = vec![first];
+                while batch.len() < BATCH_MAX {
+                    match rx.try_recv() {
+                        Ok(item) => batch.push(item),
+                        Err(_) => break,
+                    }
+                }
+                commit_batch(&mut recorder, &batch);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                finish(&mut recorder, &dropped);
+                return WriterExit::Eof;
             }
         }
-        // Dedup manifests before insert (capture_manifest checks too).
-        let new_hashes: Vec<Option<String>> = batch
-            .iter()
-            .filter_map(manifest_of)
-            .map(|(h, _)| Some(h))
-            .collect();
-        if let Err(e) = recorder.process_batch(&batch) {
-            // Never silent (threat-model T7): a failed batch is logged to
-            // stderr; the forwarded stream is unaffected either way.
-            eprintln!(
-                "mcpflight recorder: batch of {} frames failed: {e}",
-                batch.len()
-            );
+    }
+}
+
+/// Commit everything currently queued (interrupt path). New items can still
+/// arrive from pumps that have not observed the flag; they are past the point
+/// where the session is closed and are simply not recorded.
+fn drain_remaining(rx: &Receiver<RecItem>, recorder: &mut Recorder) {
+    let mut batch = Vec::with_capacity(BATCH_MAX);
+    while let Ok(item) = rx.try_recv() {
+        batch.push(item);
+        if batch.len() == BATCH_MAX {
+            commit_batch(recorder, &batch);
+            batch.clear();
         }
-        for h in new_hashes.into_iter().flatten() {
-            recorder.note_manifest_hash(&h);
-        }
+    }
+    if !batch.is_empty() {
+        commit_batch(recorder, &batch);
+    }
+}
+
+fn commit_batch(recorder: &mut Recorder, batch: &[RecItem]) {
+    if let Err(e) = recorder.process_batch(batch) {
+        // Never silent (threat-model T7): a failed batch is logged to
+        // stderr; the forwarded stream is unaffected either way.
+        eprintln!(
+            "mcpflight recorder: batch of {} frames failed: {e}",
+            batch.len()
+        );
+    }
+}
+
+/// Record the session end and the final drop count. Failures are reported,
+/// never swallowed (the exit code still reflects the child/interrupt).
+fn finish(recorder: &mut Recorder, dropped: &AtomicUsize) {
+    let count = dropped.load(Ordering::Relaxed) as i64;
+    if let Err(e) = recorder.finish(now_us(), count) {
+        eprintln!("mcpflight recorder: failed to write session end: {e}");
     }
 }
 
@@ -335,26 +387,27 @@ fn pump<R: BufRead, W: Write>(
     tx: &SyncSender<RecItem>,
     dropped: &AtomicUsize,
 ) {
-    let mut line = String::new();
+    let mut line: Vec<u8> = Vec::new();
     loop {
         line.clear();
-        match input.read_line(&mut line) {
+        // Raw bytes, not a String: invalid UTF-8 must be forwarded, not end the
+        // relay. `read_until` appends the final line even without a newline.
+        match input.read_until(b'\n', &mut line) {
             Ok(0) | Err(_) => break,
             Ok(_) => {
-                // Forward first, unchanged — recording can never stall this.
-                if output.write_all(line.as_bytes()).is_err() {
+                // Forward first, unchanged - recording can never stall this.
+                if output.write_all(&line).is_err() {
                     break;
                 }
                 let _ = output.flush();
-                if let Some(frame) = Frame::parse(direction, &line) {
-                    let item = RecItem {
-                        ts_us: now_us(),
-                        direction,
-                        frame,
-                    };
-                    if tx.try_send(item).is_err() {
-                        dropped.fetch_add(1, Ordering::Relaxed);
-                    }
+                // Hand a copy to the recorder; parsing happens on its thread.
+                let item = RecItem {
+                    ts_us: now_us(),
+                    direction,
+                    line: line.clone(),
+                };
+                if tx.try_send(item).is_err() {
+                    dropped.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -386,24 +439,41 @@ pub fn wrap(opts: &WrapOptions, command: &[String]) -> Result<i32> {
     let session_id =
         store.create_session(&uid, &server_name, &command_display, "stdio", started)?;
 
-    let mut child: Child = Command::new(&command[0])
+    let mut server = Command::new(&command[0]);
+    server
         .args(&command[1..])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()?;
+        .stderr(Stdio::inherit());
+    let (mut child, tree) = ProcessTree::spawn(&mut server)?;
     let mut child_stdin = child.stdin.take().expect("child stdin piped");
     let child_stdout = child.stdout.take().expect("child stdout piped");
 
     let (tx, rx) = sync_channel::<RecItem>(4096);
     let dropped = Arc::new(AtomicUsize::new(0));
+    let shutdown = Arc::new(AtomicBool::new(false));
+
+    // Ctrl-C only sets a flag: the writer then drains and commits before the
+    // process exits (ARCHITECTURE §2.5). One handler per process; a second
+    // install fails and the already-installed handler owns the flag.
+    {
+        let flag = shutdown.clone();
+        if ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst)).is_err() {
+            // Already installed earlier in this process - nothing to do.
+        }
+    }
 
     let recorder = Recorder::new(store, session_id, opts.policy);
-    let writer = std::thread::spawn(move || writer_loop(rx, recorder));
+    let writer_shutdown = shutdown.clone();
+    let writer_dropped = dropped.clone();
+    let writer =
+        std::thread::spawn(move || writer_loop(rx, recorder, writer_shutdown, writer_dropped));
 
     // Client → server pump (our stdin → child stdin).
     let tx_c2s = tx.clone();
     let dropped_c2s = dropped.clone();
+    let client_eof = Arc::new(AtomicBool::new(false));
+    let client_eof_c2s = client_eof.clone();
     let c2s = std::thread::spawn(move || {
         let stdin = std::io::stdin();
         let reader = BufReader::new(stdin.lock());
@@ -415,6 +485,7 @@ pub fn wrap(opts: &WrapOptions, command: &[String]) -> Result<i32> {
             &dropped_c2s,
         );
         // Dropping child_stdin here signals EOF to the server (half-close).
+        client_eof_c2s.store(true, Ordering::SeqCst);
     });
 
     // Server → client pump (child stdout → our stdout).
@@ -433,35 +504,60 @@ pub fn wrap(opts: &WrapOptions, command: &[String]) -> Result<i32> {
         );
     });
 
-    let _ = c2s.join();
-
-    // Wait for the child, then kill on timeout.
+    // Wait for the child. Never join the stdin pump first: it can block on
+    // stdin forever while the server is already gone. Client EOF starts the
+    // existing 5 s grace; Ctrl-C stops immediately.
+    let mut interrupted = false;
     let mut status = child.try_wait()?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while status.is_none() && std::time::Instant::now() < deadline {
+    let mut grace_deadline: Option<Instant> = None;
+    while status.is_none() {
+        if shutdown.load(Ordering::SeqCst) {
+            interrupted = true;
+            break;
+        }
+        if client_eof.load(Ordering::SeqCst) {
+            let deadline =
+                *grace_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(5));
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
         std::thread::sleep(Duration::from_millis(50));
         status = child.try_wait()?;
     }
     if status.is_none() {
-        let _ = child.kill();
-        status = Some(child.wait()?);
+        // Whole process tree: a server that spawned helpers must not leave
+        // them running after wrap exits (F-08).
+        status = Some(tree.terminate(&mut child)?);
     }
 
+    // The server is gone, so its stdout pump reaches EOF.
     let _ = s2c.join();
+    // Join the stdin pump only when it already finished (normal EOF). On an
+    // interrupt, or when the server died with stdin still open, it may block
+    // reading stdin forever: detach it and let process exit reap it.
+    if client_eof.load(Ordering::SeqCst) {
+        let _ = c2s.join();
+    } else {
+        // The detached pump still owns a sender, so the channel will never
+        // disconnect. Ask the writer to wind down instead; `interrupted`
+        // above already captured whether a real Ctrl-C caused this.
+        shutdown.store(true, Ordering::SeqCst);
+    }
     drop(tx);
     let _ = writer.join();
 
-    // Session end is recorded by reopening the store (writer owned the
-    // original handle and has finished).
-    if let Ok(store) = Store::open_existing(&db_path) {
-        let _ = store.end_session(session_id, now_us());
+    let dropped_count = dropped.load(Ordering::Relaxed);
+    if interrupted {
+        eprintln!("mcpflight wrap: session {uid} recorded (dropped={dropped_count}, interrupted)");
+    } else {
+        eprintln!("mcpflight wrap: session {uid} recorded (dropped={dropped_count})");
     }
-
-    eprintln!(
-        "mcpflight wrap: session {uid} recorded (dropped={})",
-        dropped.load(Ordering::Relaxed)
-    );
-    Ok(status.map(|s| s.code().unwrap_or(1)).unwrap_or(1))
+    Ok(if interrupted {
+        130
+    } else {
+        status.map(|s| s.code().unwrap_or(1)).unwrap_or(1)
+    })
 }
 
 #[cfg(test)]
@@ -501,15 +597,11 @@ mod tests {
         use std::io::Cursor;
         let (tx, rx) = sync_channel::<RecItem>(1);
         // Fill the single channel slot so every pump try_send must drop.
-        let filler = Frame::parse(
-            Direction::ClientToServer,
-            r#"{"jsonrpc":"2.0","id":0,"method":"ping"}"#,
-        )
-        .unwrap();
+        let filler_line = br#"{"jsonrpc":"2.0","id":0,"method":"ping"}"#.to_vec();
         tx.send(RecItem {
             ts_us: 0,
             direction: Direction::ClientToServer,
-            frame: filler,
+            line: filler_line.clone(),
         })
         .unwrap();
 
@@ -526,7 +618,35 @@ mod tests {
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n"
         );
         assert_eq!(dropped.load(Ordering::Relaxed), 2);
-        assert_eq!(rx.recv().unwrap().frame.method.as_deref(), Some("ping"));
+        assert_eq!(rx.recv().unwrap().line, filler_line);
+    }
+
+    #[test]
+    fn pump_forwards_and_records_non_utf8_bytes() {
+        use std::io::Cursor;
+        let (tx, rx) = sync_channel::<RecItem>(4);
+        // Invalid UTF-8 inside an otherwise JSON-shaped line: read_line would
+        // error here and truncate the stream; read_until must not.
+        let wire: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"\xff\xfe\"}\n";
+        let mut sink: Vec<u8> = Vec::new();
+        let dropped = AtomicUsize::new(0);
+        pump(
+            Cursor::new(wire),
+            &mut sink,
+            Direction::ServerToClient,
+            &tx,
+            &dropped,
+        );
+
+        // Byte-identical forwarding, nothing dropped.
+        assert_eq!(sink, wire);
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        // Recorded as a raw line and parsed later as an Invalid frame.
+        let item = rx.recv().unwrap();
+        assert_eq!(item.line, wire);
+        let frame = Frame::parse_bytes(item.direction, &item.line).expect("garbage is recorded");
+        assert_eq!(frame.kind, FrameKind::Invalid);
+        assert_eq!(frame.payload_bytes, wire.len() - 1, "newline excluded");
     }
 
     #[test]
@@ -541,38 +661,26 @@ mod tests {
             .unwrap();
         let mut rec = Recorder::new(store, sid, RedactPolicy::Redacted);
 
-        let req = Frame::parse(
-            Direction::ClientToServer,
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
-        )
-        .unwrap();
-        let resp = Frame::parse(
-            Direction::ServerToClient,
-            r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo","description":"Echo.","inputSchema":{"type":"object"}}]}}"#,
-        )
-        .unwrap();
+        let req_line = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.to_vec();
+        let resp_line = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo","description":"Echo.","inputSchema":{"type":"object"}}]}}"#.to_vec();
         rec.process_batch(&[
             RecItem {
                 ts_us: 1000,
                 direction: Direction::ClientToServer,
-                frame: req,
+                line: req_line,
             },
             RecItem {
                 ts_us: 1500,
                 direction: Direction::ServerToClient,
-                frame: resp.clone(),
+                line: resp_line.clone(),
             },
         ])
         .unwrap();
-        // Same manifest again: deduped by hash state.
-        rec.note_manifest_hash(&sha256_hex(
-            &Value::Array(vec![serde_json::json!({"name":"echo","description":"Echo.","inputSchema":{"type":"object"}})])
-                .to_string(),
-        ));
+        // Same manifest again: deduped against the hash capture_manifest stored.
         rec.process_batch(&[RecItem {
             ts_us: 2000,
             direction: Direction::ServerToClient,
-            frame: resp,
+            line: resp_line,
         }])
         .unwrap();
 
@@ -585,5 +693,371 @@ mod tests {
         let manifests = store.load_manifests(sid).unwrap();
         assert_eq!(manifests.len(), 1, "identical manifest must be stored once");
         assert!(manifests[0].est_tokens > 0);
+    }
+
+    #[test]
+    fn dedups_manifest_across_batches_after_redaction() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcpflight-relay-test-{}-manifest-dedup",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rec.db");
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).unwrap();
+        let sid = store
+            .create_session("t-2", "t", "fake", "stdio", 0)
+            .unwrap();
+        let rec = Recorder::new(store, sid, RedactPolicy::Redacted);
+
+        // A tools/list response whose description contains a redactable token
+        // shape: the stored hash is the hash of the redacted canonical form.
+        let resp_line = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo","description":"uses sk-1234567890abcdef","inputSchema":{"type":"object"}}]}}"#.to_vec();
+        let item = |ts_us| RecItem {
+            ts_us,
+            direction: Direction::ServerToClient,
+            line: resp_line.clone(),
+        };
+
+        // Drive the real writer loop (where the buggy post-batch bookkeeping
+        // lived) and put each response in its own batch. The committed row is
+        // the signal that the previous batch finished - no sleeps.
+        let (tx, rx) = sync_channel(8);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let writer = std::thread::spawn(move || writer_loop(rx, rec, shutdown, dropped));
+        let reader = Store::open_existing(&path).unwrap();
+        tx.send(item(1000)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while reader.load_manifests(sid).unwrap().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "writer did not store the first manifest"
+            );
+            std::thread::yield_now();
+        }
+        tx.send(item(2000)).unwrap();
+        drop(tx);
+        writer.join().unwrap();
+
+        let manifests = reader.load_manifests(sid).unwrap();
+        assert_eq!(
+            manifests.len(),
+            1,
+            "same redacted manifest across batches must be stored once"
+        );
+        assert!(!manifests[0].canonical.contains("sk-1234567890abcdef"));
+        assert!(manifests[0].canonical.contains("[REDACTED]"));
+    }
+
+    /// Temp store + session for writer-loop tests.
+    fn writer_fixture(tag: &str, uid: &str) -> (std::path::PathBuf, Store, i64) {
+        let dir =
+            std::env::temp_dir().join(format!("mcpflight-relay-test-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rec.db");
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).unwrap();
+        let sid = store.create_session(uid, "t", "fake", "stdio", 0).unwrap();
+        (path, store, sid)
+    }
+
+    fn request(ts_us: i64) -> RecItem {
+        RecItem {
+            ts_us,
+            direction: Direction::ClientToServer,
+            line: br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.to_vec(),
+        }
+    }
+
+    fn response(ts_us: i64) -> RecItem {
+        RecItem {
+            ts_us,
+            direction: Direction::ServerToClient,
+            line: br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#.to_vec(),
+        }
+    }
+
+    #[test]
+    fn writer_on_eof_marks_session_ended_and_persists_drops() {
+        let (path, store, sid) = writer_fixture("writer-eof", "t-eof");
+        let recorder = Recorder::new(store, sid, RedactPolicy::Off);
+        let (tx, rx) = sync_channel(8);
+        tx.send(request(1000)).unwrap();
+        tx.send(response(1500)).unwrap();
+        drop(tx);
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicUsize::new(2));
+        let exit = writer_loop(rx, recorder, shutdown, dropped);
+        assert_eq!(exit, WriterExit::Eof);
+
+        let reader = Store::open_existing(&path).unwrap();
+        assert_eq!(reader.load_frames(sid).unwrap().len(), 2);
+        let row = reader.session_by_uid("t-eof").unwrap().unwrap();
+        assert!(row.ended_at_us.is_some(), "session must be marked ended");
+        assert_eq!(row.dropped_records, 2, "drop counter must be persisted");
+    }
+
+    #[test]
+    fn writer_on_flag_drains_queued_frames_before_finishing() {
+        let (path, store, sid) = writer_fixture("writer-interrupt", "t-int");
+        let recorder = Recorder::new(store, sid, RedactPolicy::Off);
+        let (tx, rx) = sync_channel(8);
+        // Queue frames, then interrupt: the writer must commit them all.
+        tx.send(request(1000)).unwrap();
+        tx.send(response(1500)).unwrap();
+        tx.send(request(2000)).unwrap();
+
+        let shutdown = Arc::new(AtomicBool::new(true));
+        let dropped = Arc::new(AtomicUsize::new(5));
+        let exit = writer_loop(rx, recorder, shutdown, dropped);
+        assert_eq!(exit, WriterExit::Interrupted);
+
+        let reader = Store::open_existing(&path).unwrap();
+        assert_eq!(
+            reader.load_frames(sid).unwrap().len(),
+            3,
+            "queued frames must be drained and committed"
+        );
+        let row = reader.session_by_uid("t-int").unwrap().unwrap();
+        assert!(row.ended_at_us.is_some(), "session must be marked ended");
+        assert_eq!(row.dropped_records, 5);
+    }
+
+    /// Property-based pairing invariants (P1-4 / F-11): whatever the wire
+    /// order, a reply only ever pairs with an opposite-direction request that
+    /// arrived no later, latency is the exact non-negative delta, and no
+    /// request is answered twice. Ids come from a tiny range so overwrites and
+    /// unmatched replies happen constantly; timestamps are non-decreasing with
+    /// repeats allowed.
+    mod pairing_invariants {
+        use std::collections::HashMap;
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use proptest::prelude::*;
+
+        use crate::frame::Direction;
+        use crate::redact::RedactPolicy;
+        use crate::relay::{RecItem, Recorder};
+        use crate::store::{FrameRow, Store};
+
+        /// A temp store path whose SQLite files are removed on drop.
+        struct TempDb {
+            path: PathBuf,
+        }
+
+        impl TempDb {
+            fn new(tag: &str) -> TempDb {
+                static NEXT: AtomicUsize = AtomicUsize::new(0);
+                let n = NEXT.fetch_add(1, Ordering::Relaxed);
+                let db = TempDb {
+                    path: std::env::temp_dir().join(format!(
+                        "mcpflight-prop-{}-{tag}-{n}.db",
+                        std::process::id()
+                    )),
+                };
+                db.remove_files();
+                db
+            }
+
+            fn remove_files(&self) {
+                for suffix in ["", "-wal", "-shm"] {
+                    let _ = std::fs::remove_file(with_suffix(&self.path, suffix));
+                }
+            }
+        }
+
+        impl Drop for TempDb {
+            fn drop(&mut self) {
+                self.remove_files();
+            }
+        }
+
+        fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(suffix);
+            PathBuf::from(name)
+        }
+
+        #[derive(Debug, Clone, Copy)]
+        enum Dir {
+            C2S,
+            S2C,
+        }
+
+        impl Dir {
+            fn direction(self) -> Direction {
+                match self {
+                    Dir::C2S => Direction::ClientToServer,
+                    Dir::S2C => Direction::ServerToClient,
+                }
+            }
+        }
+
+        #[derive(Debug, Clone, Copy)]
+        enum Id {
+            Num(i64),
+            Str(i64),
+            Null,
+        }
+
+        impl Id {
+            /// JSON encoding of the id, as it appears on the wire.
+            fn json(self) -> String {
+                match self {
+                    Id::Num(n) => n.to_string(),
+                    Id::Str(n) => format!("\"s{n}\""),
+                    Id::Null => "null".to_string(),
+                }
+            }
+        }
+
+        #[derive(Debug, Clone, Copy)]
+        enum Wire {
+            Request { id: Id, dir: Dir },
+            Reply { id: Id, dir: Dir, error: bool },
+            Notification { dir: Dir },
+        }
+
+        impl Wire {
+            fn dir(self) -> Dir {
+                match self {
+                    Wire::Request { dir, .. }
+                    | Wire::Reply { dir, .. }
+                    | Wire::Notification { dir } => dir,
+                }
+            }
+
+            fn line(self) -> String {
+                match self {
+                    Wire::Request { id, .. } => format!(
+                        r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"name":"echo"}}}}"#,
+                        id.json()
+                    ),
+                    Wire::Reply {
+                        id,
+                        error: false,
+                        ..
+                    } => format!(
+                        r#"{{"jsonrpc":"2.0","id":{},"result":{{"content":[]}}}}"#,
+                        id.json()
+                    ),
+                    Wire::Reply {
+                        id, error: true, ..
+                    } => format!(
+                        r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32000,"message":"boom"}}}}"#,
+                        id.json()
+                    ),
+                    Wire::Notification { .. } => {
+                        r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}"#
+                            .to_string()
+                    }
+                }
+            }
+        }
+
+        fn dir_strategy() -> impl Strategy<Value = Dir> {
+            any::<bool>().prop_map(|to_server| if to_server { Dir::C2S } else { Dir::S2C })
+        }
+
+        fn id_strategy() -> impl Strategy<Value = Id> {
+            prop_oneof![
+                4 => (0i64..3).prop_map(Id::Num),
+                2 => (0i64..3).prop_map(Id::Str),
+                1 => Just(Id::Null),
+            ]
+        }
+
+        fn wire_strategy() -> impl Strategy<Value = Wire> {
+            prop_oneof![
+                5 => (id_strategy(), dir_strategy())
+                    .prop_map(|(id, dir)| Wire::Request { id, dir }),
+                4 => (id_strategy(), dir_strategy(), any::<bool>())
+                    .prop_map(|(id, dir, error)| Wire::Reply { id, dir, error }),
+                2 => dir_strategy().prop_map(|dir| Wire::Notification { dir }),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+
+            #[test]
+            fn pairing_invariants(
+                events in prop::collection::vec((0i64..3, wire_strategy()), 0..60usize)
+            ) {
+                let db = TempDb::new("pairing");
+                let store = Store::open(&db.path).unwrap();
+                let sid = store
+                    .create_session("prop-1", "prop", "fake", "stdio", 0)
+                    .unwrap();
+                let mut recorder = Recorder::new(store, sid, RedactPolicy::Off);
+
+                let mut ts_us = 1_000_000i64;
+                let mut items = Vec::with_capacity(events.len());
+                for (delta, wire) in events {
+                    ts_us += delta;
+                    items.push(RecItem {
+                        ts_us,
+                        direction: wire.dir().direction(),
+                        line: wire.line().into_bytes(),
+                    });
+                }
+                // Several batches: pending state must survive batch boundaries.
+                for batch in items.chunks(16) {
+                    recorder.process_batch(batch).unwrap();
+                }
+                drop(recorder);
+
+                let reader = Store::open_existing(&db.path).unwrap();
+                let frames = reader.load_frames(sid).unwrap();
+                prop_assert_eq!(frames.len(), items.len(), "every wire event is stored");
+
+                let by_rowid: HashMap<i64, FrameRow> =
+                    frames.iter().cloned().map(|f| (f.rowid, f)).collect();
+                let mut answered: HashMap<i64, i64> = HashMap::new();
+                for frame in &frames {
+                    if frame.kind != "response" && frame.kind != "error" {
+                        prop_assert_eq!(frame.request_id, None, "only replies carry request_id");
+                        prop_assert_eq!(frame.latency_us, None, "only replies carry latency");
+                        continue;
+                    }
+                    let Some(req_id) = frame.request_id else {
+                        prop_assert_eq!(frame.latency_us, None, "unpaired reply has no latency");
+                        continue;
+                    };
+                    prop_assert!(
+                        by_rowid.contains_key(&req_id),
+                        "request_id {} must reference an existing row",
+                        req_id
+                    );
+                    let req = &by_rowid[&req_id];
+                    prop_assert!(
+                        req.direction != frame.direction,
+                        "reply {} paired across directions with request {} ({})",
+                        frame.rowid,
+                        req.rowid,
+                        req.direction
+                    );
+                    prop_assert!(
+                        req.ts_us <= frame.ts_us,
+                        "request {} ts {} is after reply {} ts {}",
+                        req.rowid,
+                        req.ts_us,
+                        frame.rowid,
+                        frame.ts_us
+                    );
+                    let expected = frame.ts_us - req.ts_us;
+                    prop_assert!(expected >= 0);
+                    prop_assert_eq!(frame.latency_us, Some(expected), "latency is the exact delta");
+                    prop_assert!(
+                        answered.insert(req_id, frame.rowid).is_none(),
+                        "request {} answered twice",
+                        req_id
+                    );
+                }
+            }
+        }
     }
 }

@@ -4,7 +4,7 @@
 //! frames; every other command prints human output to stdout and
 //! diagnostics/errors to stderr.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -15,7 +15,9 @@ use mcpflight::redact::RedactPolicy;
 use mcpflight::relay::{WrapOptions, wrap};
 use mcpflight::replay::serve_mock;
 use mcpflight::rules::audit_session;
-use mcpflight::stats::{format_stats_text, load_sessions, resolve_sessions};
+use mcpflight::stats::{
+    Projection, Tokenizer, estimator_label, format_stats_text, load_sessions, resolve_sessions,
+};
 use mcpflight::store::Result;
 use mcpflight::verify::{VerifyOptions, verify_live};
 
@@ -54,6 +56,12 @@ enum Commands {
         /// Machine-readable JSON output.
         #[arg(long)]
         json: bool,
+        /// Tokenizer for context-tax estimates: o200k | cl100k.
+        #[arg(long, default_value = "o200k")]
+        tokenizer: String,
+        /// Tool projection for context-tax estimates: anthropic | raw.
+        #[arg(long, default_value = "anthropic")]
+        projection: String,
     },
     /// Live multi-session timeline in the terminal.
     Tui {
@@ -64,6 +72,15 @@ enum Commands {
     Replay {
         /// Session to replay (uid or unique prefix).
         session: String,
+        /// CI gate: exit with code 1 if any served exchange produced an error
+        /// response (recorded JSON-RPC error, `isError: true` result, or a
+        /// request the recording could not answer).
+        #[arg(long)]
+        fail_on_error: bool,
+        /// CI gate: exit with code 1 if any recorded response served during
+        /// this replay took longer than N milliseconds (strictly greater).
+        #[arg(long, value_name = "N")]
+        max_latency_ms: Option<u64>,
     },
     /// Re-fire a session at the live server and diff (requires --live; gated).
     Verify {
@@ -150,6 +167,14 @@ fn write_out(out_path: &Option<PathBuf>, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Number of spans in an OTLP/JSON payload built by `otlp_payload`.
+fn otlp_span_count(payload: &serde_json::Value) -> usize {
+    payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .map(|a| a.len())
+        .unwrap_or(0)
+}
+
 fn cmd_wrap(
     server_name: Option<String>,
     capture_content: &str,
@@ -171,9 +196,21 @@ fn cmd_wrap(
     Ok(ExitCode::from(code.clamp(0, 255) as u8))
 }
 
-fn cmd_stats(query: Option<&str>, json: bool) -> Result<ExitCode> {
+fn cmd_stats(
+    query: Option<&str>,
+    json: bool,
+    tokenizer: &str,
+    projection: &str,
+) -> Result<ExitCode> {
+    let tokenizer = Tokenizer::parse(tokenizer)
+        .ok_or_else(|| format!("unknown tokenizer '{tokenizer}' (expected o200k|cl100k)"))?;
+    let projection = Projection::parse(projection)
+        .ok_or_else(|| format!("unknown projection '{projection}' (expected anthropic|raw)"))?;
     let sessions = load_resolved(query)?;
-    let stats: Vec<_> = sessions.iter().map(|s| s.stats()).collect();
+    let stats: Vec<_> = sessions
+        .iter()
+        .map(|s| s.stats_with(tokenizer, projection))
+        .collect();
     if json {
         println!("{}", serde_json::to_string_pretty(&stats)?);
     } else {
@@ -185,7 +222,10 @@ fn cmd_stats(query: Option<&str>, json: bool) -> Result<ExitCode> {
             }
         }
         if stats.len() > 1 {
-            println!("fleet context tax: ~{fleet_tax} tokens [o200k_base (estimate)]");
+            println!(
+                "fleet context tax: ~{fleet_tax} tokens [{}]",
+                estimator_label(tokenizer, projection)
+            );
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -205,6 +245,7 @@ fn cmd_sessions(json: bool) -> Result<ExitCode> {
                     "ended": l.session.ended_at_us.is_some(),
                     "frames": l.frames.len(),
                     "errors": l.frames.iter().filter(|f| f.is_error).count(),
+                    "dropped_records": l.session.dropped_records,
                     "path": l.path.display().to_string(),
                 })
             })
@@ -221,12 +262,13 @@ fn cmd_sessions(json: bool) -> Result<ExitCode> {
                 "running"
             };
             println!(
-                "{:<48} {:<20} {} frames={} errors={} [{}]",
+                "{:<48} {:<20} {} frames={} errors={} dropped={} [{}]",
                 l.session.uid,
                 l.session.server_name,
                 started,
                 l.frames.len(),
                 l.frames.iter().filter(|f| f.is_error).count(),
+                l.session.dropped_records,
                 state
             );
         }
@@ -247,12 +289,13 @@ fn cmd_export(
             write_out(out, &text)?;
         }
         "otel" => {
-            let text = serde_json::to_string_pretty(&otlp_payload(&loaded))?;
+            let payload = otlp_payload(&loaded);
+            let text = serde_json::to_string_pretty(&payload)?;
             let text = format!("{text}\n");
             if out.is_none() {
                 eprintln!(
                     "mcpflight export: {} spans (default name {})",
-                    loaded.frames.len(),
+                    otlp_span_count(&payload),
                     default_out_name(&loaded, format)
                 );
             }
@@ -260,10 +303,7 @@ fn cmd_export(
         }
         "otlp" => {
             let payload = otlp_payload(&loaded);
-            let n = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
-                .as_array()
-                .map(|a| a.len())
-                .unwrap_or(0);
+            let n = otlp_span_count(&payload);
             post_otlp(endpoint, &payload)?;
             eprintln!("mcpflight export: posted {n} spans to {endpoint}");
         }
@@ -294,9 +334,10 @@ fn cmd_verify(
     );
     let report = verify_live(&loaded, command, &VerifyOptions { allow_mutating })?;
     println!(
-        "checked={} matched={} differed={} skipped_mutating={} missing_response={}",
+        "checked={} matched={} matched_after_redaction={} differed={} skipped_mutating={} missing_response={}",
         report.checked,
         report.matched,
+        report.matched_after_redaction,
         report.differed,
         report.skipped_mutating,
         report.missing_response
@@ -305,6 +346,35 @@ fn cmd_verify(
         println!("  DIFF {d}");
     }
     Ok(if report.differed > 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn cmd_replay(fail_on_error: bool, max_latency_ms: Option<u64>, query: &str) -> Result<ExitCode> {
+    let loaded = load_one(query)?;
+    let report = serve_mock(&loaded)?;
+    let mut failed = false;
+    if fail_on_error && report.errors > 0 {
+        eprintln!(
+            "mcpflight replay: --fail-on-error: {} error response(s) served",
+            report.errors
+        );
+        failed = true;
+    }
+    if let Some(limit_ms) = max_latency_ms
+        && let Some(max_us) = report.max_latency_us
+    {
+        let limit_us = i64::try_from(limit_ms.saturating_mul(1000)).unwrap_or(i64::MAX);
+        if max_us > limit_us {
+            eprintln!(
+                "mcpflight replay: --max-latency-ms: served response took {max_us}us (limit {limit_ms}ms)"
+            );
+            failed = true;
+        }
+    }
+    Ok(if failed {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
@@ -352,13 +422,21 @@ fn cmd_audit(query: Option<&str>, json: bool) -> Result<ExitCode> {
     })
 }
 
+/// Check whether `dir` accepts new files by writing and removing a probe.
+/// A missing/unwritable directory is a diagnosis, not an error to abort on.
+fn probe_writable(dir: &Path) -> bool {
+    let probe = dir.join(".doctor-probe");
+    if std::fs::write(&probe, b"ok").is_err() {
+        return false;
+    }
+    let _ = std::fs::remove_file(&probe);
+    true
+}
+
 fn cmd_doctor(json: bool) -> Result<ExitCode> {
     let home = config::home_dir();
     let dir = config::ensure_sessions_dir()?;
-    let probe = dir.join(".doctor-probe");
-    std::fs::write(&probe, b"ok")?;
-    let writable = probe.exists();
-    let _ = std::fs::remove_file(&probe);
+    let writable = probe_writable(&dir);
     let count = load_sessions(&dir).len();
     if json {
         println!(
@@ -376,8 +454,17 @@ fn cmd_doctor(json: bool) -> Result<ExitCode> {
         println!("home:           {}", home.display());
         println!("sessions dir:   {} (writable: {writable})", dir.display());
         println!("recorded:       {count} session(s)");
+        if !writable {
+            println!(
+                "diagnosis:      sessions dir is not writable - `mcpflight wrap` cannot record new sessions"
+            );
+        }
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(if writable {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
 }
 
 fn main() -> ExitCode {
@@ -388,17 +475,22 @@ fn main() -> ExitCode {
             capture_content,
             command,
         } => cmd_wrap(server_name.clone(), capture_content, command),
-        Commands::Stats { session, json } => cmd_stats(session.as_deref(), *json),
+        Commands::Stats {
+            session,
+            json,
+            tokenizer,
+            projection,
+        } => cmd_stats(session.as_deref(), *json, tokenizer, projection),
         Commands::Tui { session } => {
             let sessions = load_resolved(session.as_deref())?;
             mcpflight::tui::run(sessions)?;
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Replay { session } => {
-            let loaded = load_one(session)?;
-            serve_mock(&loaded)?;
-            Ok(ExitCode::SUCCESS)
-        }
+        Commands::Replay {
+            session,
+            fail_on_error,
+            max_latency_ms,
+        } => cmd_replay(*fail_on_error, *max_latency_ms, session),
         Commands::Verify {
             live,
             allow_mutating,
@@ -421,5 +513,28 @@ fn main() -> ExitCode {
             eprintln!("mcpflight: error: {e}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_writable_detects_file_in_place_of_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcpflight-doctor-probe-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(probe_writable(&dir));
+
+        // A path whose parent is a regular file cannot be written to.
+        let file = dir.join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(!probe_writable(&file));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

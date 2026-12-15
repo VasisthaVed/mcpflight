@@ -13,5 +13,6 @@ pub mod replay;
 pub mod rules;
 pub mod stats;
 pub mod store;
+pub mod tree;
 pub mod tui;
 pub mod verify;

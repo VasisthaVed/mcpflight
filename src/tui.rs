@@ -5,7 +5,7 @@
 use std::io::stdout;
 
 use crossterm::ExecutableCommand;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
@@ -64,6 +64,7 @@ pub fn run(sessions: Vec<LoadedSession>) -> Result<()> {
     let mut rows: Vec<FrameRow> = sessions.iter().flat_map(|s| s.frames.clone()).collect();
     rows.sort_by_key(|r| r.ts_us);
     let session_count = sessions.len();
+    let dropped_records: i64 = sessions.iter().map(|s| s.session.dropped_records).sum();
 
     enable_raw_mode()?;
     let mut out = stdout();
@@ -71,6 +72,20 @@ pub fn run(sessions: Vec<LoadedSession>) -> Result<()> {
     let backend = CrosstermBackend::new(out);
     let mut terminal = Terminal::new(backend)?;
 
+    // The loop can fail (draw/read errors), so restore the terminal on both
+    // the success and the error path before returning.
+    let loop_result = event_loop(&mut terminal, rows, session_count, dropped_records);
+    let restore_result = restore_terminal(&mut terminal);
+    loop_result.and(restore_result)
+}
+
+/// Draw/input loop; returns when the user quits or on a terminal error.
+fn event_loop(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    rows: Vec<FrameRow>,
+    session_count: usize,
+    dropped_records: i64,
+) -> Result<()> {
     let mut scroll: usize = 0;
     let mut filter = String::new();
     let mut filtering = false;
@@ -98,7 +113,7 @@ pub fn run(sessions: Vec<LoadedSession>) -> Result<()> {
                 .split(frame.area());
 
             let header = Paragraph::new(format!(
-                "mcpflight tui — {session_count} session(s), {} frame(s){}",
+                "mcpflight tui — {session_count} session(s), {} frame(s), {dropped_records} dropped{}",
                 filtered.len(),
                 if filter.is_empty() {
                     String::new()
@@ -139,6 +154,9 @@ pub fn run(sessions: Vec<LoadedSession>) -> Result<()> {
                 continue;
             }
             match key.code {
+                // Ctrl-C arrives as a key event in raw mode; quit even while
+                // filtering (the filter would otherwise swallow it as 'c').
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => quit = true,
                 KeyCode::Char('q') if !filtering => quit = true,
                 KeyCode::Char('j') if !filtering => scroll = scroll.saturating_add(1),
                 KeyCode::Char('k') if !filtering => scroll = scroll.saturating_sub(1),
@@ -164,11 +182,30 @@ pub fn run(sessions: Vec<LoadedSession>) -> Result<()> {
             }
         }
     }
-
-    disable_raw_mode()?;
-    terminal.backend_mut().execute(LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
     Ok(())
+}
+
+/// Undo raw mode, the alternate screen and the hidden cursor, attempting
+/// every step even if an earlier one fails.
+fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result<()> {
+    let mut first_err: Option<Box<dyn std::error::Error>> = None;
+    if let Err(e) = disable_raw_mode() {
+        first_err = Some(e.into());
+    }
+    if let Err(e) = terminal.backend_mut().execute(LeaveAlternateScreen)
+        && first_err.is_none()
+    {
+        first_err = Some(e.into());
+    }
+    if let Err(e) = terminal.show_cursor()
+        && first_err.is_none()
+    {
+        first_err = Some(e.into());
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]

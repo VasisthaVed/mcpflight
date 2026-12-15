@@ -1,11 +1,25 @@
 //! Secret redaction for captured payloads.
 //!
 //! Policy (ARCHITECTURE §2.6): `redacted` is the default. Values under
-//! credential-looking keys are replaced wholesale; string values are scanned
-//! for token shapes (bearer tokens, `sk-…` keys, JWTs, PEM blocks, AWS key
-//! ids, GitHub tokens). Redaction runs before anything touches disk, and
-//! the *forwarded* bytes are never touched — redaction only affects the copy
-//! that gets recorded.
+//! credential-looking keys are masked while container structure is preserved;
+//! string values are scanned for token shapes (bearer tokens, `sk-…` keys,
+//! JWTs, PEM blocks, AWS key ids, GitHub tokens). Redaction runs before
+//! anything touches disk, and the *forwarded* bytes are never touched —
+//! redaction only affects the copy that gets recorded.
+//!
+//! Two heuristics keep the redactor from destroying useful data:
+//! - Prefixed key shapes only match at a token boundary (the preceding byte is
+//!   not an ASCII alphanumeric, `_` or `-`), and short ambiguous prefixes
+//!   (`sk-`) additionally need a digit or uppercase letter in the body.
+//! - A key is credential-looking when any 1- or 2-segment window of its
+//!   normalized form is on the denylist. Normalization splits camelCase,
+//!   lowercases and maps `-`/`.` to `_`, so `accessToken`, `password_hash` and
+//!   `authorization_header` match while `max_tokens` and `tokenizer` do not.
+//!   Window matching accepts mild over-redaction (`cookie_consent` matches
+//!   `cookie`): over-redaction is the safe direction.
+//! - Under a sensitive key, containers keep their shape. Schema-structural
+//!   strings survive but are still scrubbed for token shapes; every other
+//!   string leaf is masked.
 
 use serde_json::Value;
 
@@ -47,7 +61,7 @@ impl RedactPolicy {
     }
 }
 
-const SENSITIVE_KEY_PARTS: [&str; 10] = [
+const SENSITIVE_KEY_PARTS: [&str; 14] = [
     "token",
     "secret",
     "password",
@@ -58,11 +72,85 @@ const SENSITIVE_KEY_PARTS: [&str; 10] = [
     "cookie",
     "private_key",
     "credential",
+    // Multi-segment entries the window match needs (a single segment such as
+    // `key` or `access` is far too broad to be sensitive on its own).
+    "credentials",
+    "access_token",
+    "refresh_token",
+    "client_secret",
 ];
 
+/// Keys that describe a schema's shape rather than carry data. Under a
+/// sensitive key their string values survive redaction (a tool parameter named
+/// `token` must keep `{"type":"string","description":…}`); everything else in
+/// the container is treated as a value.
+const SCHEMA_STRUCTURAL_KEYS: [&str; 8] = [
+    "type",
+    "description",
+    "title",
+    "format",
+    "pattern",
+    "required",
+    "$ref",
+    "$schema",
+];
+
+fn is_schema_structural_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    SCHEMA_STRUCTURAL_KEYS.contains(&k.as_str())
+}
+
+/// Normalize a payload key for matching: split camelCase boundaries,
+/// lowercase, and map `-`/`.` to `_`.
+fn normalize_key(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    let mut out = String::with_capacity(key.len() + 4);
+    for (i, &c) in chars.iter().enumerate() {
+        if c.is_uppercase() {
+            let prev = i.checked_sub(1).map(|j| chars[j]);
+            let next = chars.get(i + 1);
+            // Start a new segment after lower/digit, or at the end of an
+            // acronym run ("APIKey" -> "api_key").
+            let starts_segment = match prev {
+                Some(p) => {
+                    p.is_lowercase()
+                        || p.is_ascii_digit()
+                        || (p.is_uppercase() && next.is_some_and(|n| n.is_lowercase()))
+                }
+                None => false,
+            };
+            if starts_segment && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.extend(c.to_lowercase());
+        } else if c == '-' || c == '.' || c == '_' {
+            out.push('_');
+        } else {
+            out.extend(c.to_lowercase());
+        }
+    }
+    out
+}
+
+/// Whether a key names a credential. Segment-aware: normalize (`-`/`.` -> `_`,
+/// camelCase split, lowercase), split on `_`, and match denylist entries
+/// against every 1- or 2-segment window. So `accessToken`, `x-api-key`,
+/// `password_hash` and `authorization_header` match, while `max_tokens` and
+/// `tokenizer` do not. `cookie_consent` matches `cookie` - accepted
+/// over-redaction.
 fn is_sensitive_key(key: &str) -> bool {
-    let k = key.to_lowercase();
-    SENSITIVE_KEY_PARTS.iter().any(|p| k.contains(p))
+    let normalized = normalize_key(key);
+    let segments: Vec<&str> = normalized.split('_').filter(|s| !s.is_empty()).collect();
+    if segments
+        .iter()
+        .any(|segment| SENSITIVE_KEY_PARTS.contains(segment))
+    {
+        return true;
+    }
+    segments.windows(2).any(|window| {
+        let joined = format!("{}_{}", window[0], window[1]);
+        SENSITIVE_KEY_PARTS.contains(&joined.as_str())
+    })
 }
 
 /// Scrub token-shaped substrings from free text. Deliberately conservative:
@@ -75,7 +163,10 @@ pub fn scrub_text(text: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let rest = &text[i..];
-        if let Some(len) = match_token_shape(rest) {
+        // A prefixed key is only a key at a token boundary: `risk-assessment`
+        // must not be read as `…sk-assessment`.
+        let at_boundary = i == 0 || !is_word_byte(bytes[i - 1]);
+        if let Some(len) = match_token_shape(rest, at_boundary) {
             out.push_str("[REDACTED]");
             i += len;
         } else {
@@ -100,8 +191,34 @@ fn utf8_len(first: u8) -> usize {
     }
 }
 
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+/// Prefixed credential shapes: `(prefix, minimum body length, require the body
+/// to contain a digit or uppercase letter)`.
+///
+/// The credential check is only applied to the ambiguous `sk-` family. GitHub
+/// and AWS/Slack prefixes are long and distinctive enough on their own, and a
+/// GitHub token body can legitimately be all lowercase.
+const PREFIXED_KEY_SHAPES: [(&str, usize, bool); 11] = [
+    ("sk-ant-", 8, true),
+    ("sk-", 8, true),
+    ("ghp_", 8, false),
+    ("gho_", 8, false),
+    ("ghu_", 8, false),
+    ("ghs_", 8, false),
+    ("ghr_", 8, false),
+    ("github_pat_", 8, false),
+    ("AKIA", 16, false),
+    ("xoxb-", 8, false),
+    ("xoxp-", 8, false),
+];
+
 /// If `s` starts with a token-shaped secret, return its byte length.
-fn match_token_shape(s: &str) -> Option<usize> {
+/// `at_boundary` is false when the previous byte was a word byte, which
+/// disables the prefixed-key shapes (but not PEM/bearer/JWT).
+fn match_token_shape(s: &str, at_boundary: bool) -> Option<usize> {
     // PEM block header.
     if let Some(end) = s.find("-----END ")
         && s.starts_with("-----BEGIN ")
@@ -136,28 +253,22 @@ fn match_token_shape(s: &str) -> Option<usize> {
         }
     }
     // Prefixed API keys: sk-..., sk-ant-..., ghp_/gho_/github_pat_, AKIA...
-    for prefix in [
-        "sk-ant-",
-        "sk-",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "AKIA",
-        "xoxb-",
-        "xoxp-",
-    ] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            let len = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-                .map(char::len_utf8)
-                .sum::<usize>();
-            let min = if prefix == "AKIA" { 16 } else { 8 };
-            if len >= min {
-                return Some(prefix.len() + len);
+    if at_boundary {
+        for (prefix, min_len, needs_credential) in PREFIXED_KEY_SHAPES {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                let len = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                    .map(char::len_utf8)
+                    .sum::<usize>();
+                let body = &rest[..len];
+                let looks_like_credential = !needs_credential
+                    || body
+                        .bytes()
+                        .any(|b: u8| b.is_ascii_digit() || b.is_ascii_uppercase());
+                if len >= min_len && looks_like_credential {
+                    return Some(prefix.len() + len);
+                }
             }
         }
     }
@@ -169,7 +280,7 @@ fn scrub_value(value: &mut Value) {
         Value::Object(map) => {
             for (key, v) in map.iter_mut() {
                 if is_sensitive_key(key) {
-                    *v = Value::String("[REDACTED]".to_string());
+                    redact_sensitive(v);
                 } else {
                     scrub_value(v);
                 }
@@ -184,6 +295,40 @@ fn scrub_value(value: &mut Value) {
             *s = scrub_text(s);
         }
         _ => {}
+    }
+}
+
+/// Redact a value that lives under a credential-looking key.
+///
+/// Scalars are replaced with the placeholder. Containers keep their shape:
+/// schema-structural strings survive, every other string leaf is masked, and
+/// nested sensitive keys keep applying their own rules. This is what keeps a
+/// tool parameter named `token` from losing its whole JSON schema while still
+/// hiding a `default` value.
+fn redact_sensitive(value: &mut Value) {
+    match value {
+        Value::String(s) => *s = "[REDACTED]".to_string(),
+        Value::Number(_) | Value::Bool(_) => *value = Value::String("[REDACTED]".to_string()),
+        Value::Array(items) => {
+            for item in items {
+                redact_sensitive(item);
+            }
+        }
+        Value::Object(map) => {
+            for (key, v) in map.iter_mut() {
+                if is_sensitive_key(key) {
+                    redact_sensitive(v);
+                } else if is_schema_structural_key(key) {
+                    // Keep the keyword but never its raw text: scrub_value runs
+                    // scrub_text over every string inside, so a description that
+                    // embeds a token shape is still redacted.
+                    scrub_value(v);
+                } else {
+                    redact_sensitive(v);
+                }
+            }
+        }
+        Value::Null => {}
     }
 }
 
@@ -247,6 +392,66 @@ mod tests {
         let out = redact_line("key=sk-1234567890abcdef end", RedactPolicy::Redacted);
         assert!(!out.contains("sk-1234567890abcdef"));
         assert!(out.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn hyphenated_words_are_not_prefixed_keys() {
+        let text = "risk-assessment and disk-encryption";
+        assert_eq!(scrub_text(text), text);
+    }
+
+    #[test]
+    fn prefixed_key_still_masked_at_boundary() {
+        let out = scrub_text("key=sk-1234567890abcdef end");
+        assert!(!out.contains("sk-1234567890abcdef"), "got: {out}");
+        assert!(out.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn sensitive_key_keeps_schema_shape() {
+        let line = r#"{"arguments":{"token":{"type":"string","description":"auth token","default":"hunter2"}}}"#;
+        let out = redact_line(line, RedactPolicy::Redacted);
+        assert!(out.contains(r#""type":"string""#), "got: {out}");
+        assert!(out.contains("auth token"), "got: {out}");
+        assert!(!out.contains("hunter2"), "got: {out}");
+    }
+
+    #[test]
+    fn segment_aware_sensitive_keys() {
+        for key in [
+            "access_token",
+            "x-api-key",
+            "client_secret",
+            "password_hash",
+            "authorization_header",
+            "token_expiry",
+            "accessToken",
+            "apiKey",
+            "clientSecret",
+            "authorizationHeader",
+        ] {
+            let line = format!(r#"{{"arguments":{{"{key}":"value123"}}}}"#);
+            let out = redact_line(&line, RedactPolicy::Redacted);
+            assert!(!out.contains("value123"), "{key} should be redacted: {out}");
+        }
+        for key in ["max_tokens", "tokenizer"] {
+            let line = format!(r#"{{"arguments":{{"{key}":"value123"}}}}"#);
+            let out = redact_line(&line, RedactPolicy::Redacted);
+            assert!(
+                out.contains("value123"),
+                "{key} should not be redacted: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn preserved_schema_strings_are_still_scrubbed() {
+        let line =
+            r#"{"arguments":{"token":{"type":"string","description":"key sk-1234567890abcdef"}}}"#;
+        let out = redact_line(line, RedactPolicy::Redacted);
+        assert!(out.contains(r#""type":"string""#), "got: {out}");
+        assert!(!out.contains("sk-1234567890abcdef"), "got: {out}");
+        assert!(out.contains("[REDACTED]"), "got: {out}");
     }
 
     #[test]

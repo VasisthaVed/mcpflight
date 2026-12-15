@@ -412,6 +412,7 @@ mod tests {
                 client_info: None,
                 server_info: None,
                 command: "fake".into(),
+                dropped_records: 0,
             },
             manifests: canonical
                 .map(|c| {

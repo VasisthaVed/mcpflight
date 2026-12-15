@@ -10,30 +10,133 @@ use serde_json::Value;
 
 use crate::store::{FrameRow, ManifestRow, Result, SessionRow, Store};
 
-/// Estimate tokens with the `o200k_base` BPE (the encoding used by
+/// Version of the context-tax counting method. Bump whenever the headline
+/// definition, anchoring or default projection changes, so two numbers can
+/// never be compared without knowing they were produced the same way.
+pub const CONTEXT_TAX_METHOD_VERSION: &str = "2";
+
+/// BPE tokenizer used for context-tax estimates.
+///
+/// `O200k` is the default (GPT-4o/GPT-5 class, a documented proxy for other
+/// models); `Cl100k` is the older GPT-4/3.5 encoding. Both come from
+/// `tiktoken-rs`, so numbers stay reproducible offline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tokenizer {
+    #[default]
+    O200k,
+    Cl100k,
+}
+
+impl Tokenizer {
+    /// Parse the CLI spelling: `"o200k"` or `"cl100k"`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "o200k" => Some(Self::O200k),
+            "cl100k" => Some(Self::Cl100k),
+            _ => None,
+        }
+    }
+
+    /// CLI spelling (inverse of [`Tokenizer::parse`]).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::O200k => "o200k",
+            Self::Cl100k => "cl100k",
+        }
+    }
+
+    /// tiktoken encoding name, used in user-facing estimator labels.
+    pub const fn encoding_name(self) -> &'static str {
+        match self {
+            Self::O200k => "o200k_base",
+            Self::Cl100k => "cl100k_base",
+        }
+    }
+
+    /// Count tokens in `text` with this tokenizer.
+    pub fn count(self, text: &str) -> usize {
+        let bpe = match self {
+            Self::O200k => tiktoken_rs::o200k_base_singleton(),
+            Self::Cl100k => tiktoken_rs::cl100k_base_singleton(),
+        };
+        bpe.encode_ordinary(text).len()
+    }
+}
+
+/// Which part of each tool definition is counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Projection {
+    /// `{name, description, input_schema}` - the subset Anthropic's tools API
+    /// carries (the default, matching D-016).
+    #[default]
+    Anthropic,
+    /// The full captured tool object, including `title`, `annotations`, ...
+    Raw,
+}
+
+impl Projection {
+    /// Parse the CLI spelling: `"anthropic"` or `"raw"`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "anthropic" => Some(Self::Anthropic),
+            "raw" => Some(Self::Raw),
+            _ => None,
+        }
+    }
+
+    /// CLI spelling (inverse of [`Projection::parse`]).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::Raw => "raw",
+        }
+    }
+}
+
+/// Estimate tokens with the default `o200k_base` BPE (the encoding used by
 /// GPT-4o/GPT-5-class models; a documented proxy for other tokenizers,
 /// ±~10%). Always label the estimator when surfacing numbers.
 pub fn estimate_tokens(text: &str) -> usize {
-    tiktoken_rs::o200k_base_singleton()
-        .encode_ordinary(text)
-        .len()
+    Tokenizer::default().count(text)
 }
 
-/// One tool's share of the context tax.
+/// User-facing estimator label: `encoding/projection/vN (estimate)`.
+pub fn estimator_label(tokenizer: Tokenizer, projection: Projection) -> String {
+    format!(
+        "{}/{}/v{} (estimate)",
+        tokenizer.encoding_name(),
+        projection.as_str(),
+        CONTEXT_TAX_METHOD_VERSION
+    )
+}
+
+/// One tool's anchored marginal: `count([tool]) - count([])`.
+///
+/// Signed on purpose: the tokenizer can merge across the array framing, so a
+/// tool may cost *fewer* tokens than the empty-array anchor. Marginals are a
+/// diagnostic breakdown, not an allocation - they do not sum to the
+/// whole-manifest headline.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ToolCost {
     pub name: String,
-    pub est_tokens: usize,
+    pub marginal_est_tokens: i64,
 }
 
 /// Context tax for a session: token estimates from its latest manifest.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ContextTax {
+    /// Headline: tokens of the ENTIRE canonical tools array as sent.
     pub total_est_tokens: usize,
-    pub manifest_hash: String,
-    pub tools: Vec<ToolCost>,
-    /// Always this label in user-facing output (D-016).
+    /// Estimator label carried by every surfaced number.
     pub estimator: String,
+    pub tokenizer: Tokenizer,
+    pub projection: Projection,
+    pub method_version: &'static str,
+    pub manifest_hash: String,
+    /// Per-tool anchored marginals (`sum != total_est_tokens`).
+    pub tools: Vec<ToolCost>,
 }
 
 /// Aggregated statistics for one session.
@@ -46,6 +149,8 @@ pub struct SessionStats {
     pub requests: usize,
     pub tool_calls: usize,
     pub errors: usize,
+    /// Records dropped by the capture channel (persisted by `wrap`).
+    pub dropped_records: i64,
     pub latency_p50_us: Option<i64>,
     pub latency_p95_us: Option<i64>,
     pub distinct_tools: Vec<String>,
@@ -62,8 +167,20 @@ pub struct LoadedSession {
 }
 
 impl LoadedSession {
+    /// Stats with the default tokenizer/projection.
     pub fn stats(&self) -> SessionStats {
-        compute_stats(&self.session, &self.frames, &self.manifests)
+        self.stats_with(Tokenizer::default(), Projection::default())
+    }
+
+    /// Stats with an explicit context-tax tokenizer/projection.
+    pub fn stats_with(&self, tokenizer: Tokenizer, projection: Projection) -> SessionStats {
+        compute_stats_with(
+            &self.session,
+            &self.frames,
+            &self.manifests,
+            tokenizer,
+            projection,
+        )
     }
 }
 
@@ -92,44 +209,84 @@ pub fn frame_tool_name(row: &FrameRow) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Per-tool token estimates from a manifest's canonical tools JSON.
+/// Project one captured tool object for counting.
+///
+/// `Anthropic` keeps only what Anthropic's tools API carries, normalizing the
+/// MCP-native `inputSchema` spelling to `input_schema`; `Raw` keeps the whole
+/// object unchanged.
+fn project_tool(tool: &Value, projection: Projection) -> Value {
+    match projection {
+        Projection::Raw => tool.clone(),
+        Projection::Anthropic => {
+            let mut subset = serde_json::Map::new();
+            for key in ["name", "description", "input_schema"] {
+                if let Some(v) = tool.get(key) {
+                    subset.insert(key.to_string(), v.clone());
+                }
+            }
+            // Also accept the MCP-native inputSchema spelling.
+            if !subset.contains_key("input_schema")
+                && let Some(v) = tool.get("inputSchema")
+            {
+                subset.insert("input_schema".to_string(), v.clone());
+            }
+            Value::Object(subset)
+        }
+    }
+}
+
+/// Context tax with the default tokenizer and projection.
 pub fn context_tax_for_manifest(manifest: &ManifestRow) -> Option<ContextTax> {
+    context_tax_for_manifest_with(manifest, Tokenizer::default(), Projection::default())
+}
+
+/// Whole-manifest context tax from a manifest's canonical tools JSON.
+///
+/// The headline is the token count of the entire projected tools array (what
+/// the model actually receives). Each per-tool value is an anchored marginal,
+/// `count([tool]) - count([])`, which isolates one tool's cost but does not
+/// add up to the headline.
+pub fn context_tax_for_manifest_with(
+    manifest: &ManifestRow,
+    tokenizer: Tokenizer,
+    projection: Projection,
+) -> Option<ContextTax> {
     let tools: Value = serde_json::from_str(&manifest.canonical).ok()?;
     let tools = tools.as_array()?;
-    let mut costs = Vec::new();
-    let mut total = 0usize;
-    for tool in tools {
+    let projected: Vec<Value> = tools.iter().map(|t| project_tool(t, projection)).collect();
+
+    // Headline: the ENTIRE array, not the sum of per-tool counts.
+    let total = tokenizer.count(&Value::Array(projected.clone()).to_string());
+    // Anchor: the empty-array framing every single-tool count includes.
+    let anchor = tokenizer.count("[]");
+
+    let mut costs = Vec::with_capacity(tools.len());
+    for (tool, projected_tool) in tools.iter().zip(&projected) {
         let name = tool
             .get("name")
             .and_then(Value::as_str)
             .unwrap_or("<unnamed>")
             .to_string();
-        let mut subset = serde_json::Map::new();
-        for key in ["name", "description", "input_schema"] {
-            if let Some(v) = tool.get(key) {
-                subset.insert(key.to_string(), v.clone());
-            }
-        }
-        // Also accept the MCP-native inputSchema spelling.
-        if !subset.contains_key("input_schema")
-            && let Some(v) = tool.get("inputSchema")
-        {
-            subset.insert("input_schema".to_string(), v.clone());
-        }
-        let canonical = Value::Object(subset).to_string();
-        let tokens = estimate_tokens(&canonical);
-        total += tokens;
+        let single = tokenizer.count(&Value::Array(vec![projected_tool.clone()]).to_string());
         costs.push(ToolCost {
             name,
-            est_tokens: tokens,
+            marginal_est_tokens: single as i64 - anchor as i64,
         });
     }
-    costs.sort_by(|a, b| b.est_tokens.cmp(&a.est_tokens).then(a.name.cmp(&b.name)));
+    costs.sort_by(|a, b| {
+        b.marginal_est_tokens
+            .cmp(&a.marginal_est_tokens)
+            .then(a.name.cmp(&b.name))
+    });
+
     Some(ContextTax {
         total_est_tokens: total,
+        estimator: estimator_label(tokenizer, projection),
+        tokenizer,
+        projection,
+        method_version: CONTEXT_TAX_METHOD_VERSION,
         manifest_hash: manifest.hash.clone(),
         tools: costs,
-        estimator: "o200k_base (estimate)".to_string(),
     })
 }
 
@@ -138,6 +295,24 @@ pub fn compute_stats(
     session: &SessionRow,
     frames: &[FrameRow],
     manifests: &[ManifestRow],
+) -> SessionStats {
+    compute_stats_with(
+        session,
+        frames,
+        manifests,
+        Tokenizer::default(),
+        Projection::default(),
+    )
+}
+
+/// Compute stats for one loaded session with an explicit context-tax
+/// tokenizer/projection.
+pub fn compute_stats_with(
+    session: &SessionRow,
+    frames: &[FrameRow],
+    manifests: &[ManifestRow],
+    tokenizer: Tokenizer,
+    projection: Projection,
 ) -> SessionStats {
     let requests = frames.iter().filter(|f| f.kind == "request").count();
     let tool_calls = frames
@@ -162,10 +337,13 @@ pub fn compute_stats(
         requests,
         tool_calls,
         errors,
+        dropped_records: session.dropped_records,
         latency_p50_us: percentile(&latencies, 0.50),
         latency_p95_us: percentile(&latencies, 0.95),
         distinct_tools: tool_counts.into_keys().collect(),
-        context_tax: manifests.last().and_then(context_tax_for_manifest),
+        context_tax: manifests
+            .last()
+            .and_then(|m| context_tax_for_manifest_with(m, tokenizer, projection)),
     }
 }
 
@@ -174,8 +352,8 @@ pub fn format_stats_text(s: &SessionStats) -> String {
     let mut out = String::new();
     out.push_str(&format!("{} ({})\n", s.server_name, s.uid));
     out.push_str(&format!(
-        "  frames={} requests={} tool_calls={} errors={}\n",
-        s.frames, s.requests, s.tool_calls, s.errors
+        "  frames={} requests={} tool_calls={} errors={} dropped={}\n",
+        s.frames, s.requests, s.tool_calls, s.errors, s.dropped_records
     ));
     match (s.latency_p50_us, s.latency_p95_us) {
         (Some(p50), Some(p95)) => {
@@ -192,6 +370,7 @@ pub fn format_stats_text(s: &SessionStats) -> String {
     }
     match &s.context_tax {
         Some(tax) => {
+            // Headline first: the whole array, then anchored marginals.
             out.push_str(&format!(
                 "  context tax: ~{} tokens [{}] across {} tools (manifest {})\n",
                 tax.total_est_tokens,
@@ -199,11 +378,22 @@ pub fn format_stats_text(s: &SessionStats) -> String {
                 tax.tools.len(),
                 &tax.manifest_hash[..12.min(tax.manifest_hash.len())]
             ));
+            out.push_str(&format!(
+                "    marginals: count([tool]) - count([]), may be negative, sum != total [{}]\n",
+                tax.estimator
+            ));
             for tool in tax.tools.iter().take(5) {
-                out.push_str(&format!("    {:<32} ~{}\n", tool.name, tool.est_tokens));
+                out.push_str(&format!(
+                    "    {:<32} {:+} [{}]\n",
+                    tool.name, tool.marginal_est_tokens, tax.estimator
+                ));
             }
             if tax.tools.len() > 5 {
-                out.push_str(&format!("    … +{} more\n", tax.tools.len() - 5));
+                out.push_str(&format!(
+                    "    … +{} more [{}]\n",
+                    tax.tools.len() - 5,
+                    tax.estimator
+                ));
             }
         }
         None => out.push_str("  context tax: n/a (no tools/list captured)\n"),
@@ -273,7 +463,39 @@ pub fn resolve_sessions<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{FrameRow, ManifestRow, SessionRow};
+    use crate::store::{FrameRow, ManifestRow, SessionRow, Store};
+
+    /// Assert `tools` is sorted by descending marginal, ties broken by
+    /// ascending name (the order the context-tax report promises).
+    fn assert_sorted_desc_then_name(tools: &[ToolCost]) {
+        for pair in tools.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            assert!(
+                a.marginal_est_tokens > b.marginal_est_tokens
+                    || (a.marginal_est_tokens == b.marginal_est_tokens && a.name < b.name),
+                "expected marginal-desc/name-asc order, got {a:?} before {b:?}"
+            );
+        }
+    }
+
+    /// Independent whole-manifest count: serialize the (projected) tools array
+    /// with `serde_json` and count it directly with tiktoken, bypassing
+    /// [`context_tax_for_manifest_with`].
+    fn independent_count(canonical: &str, tokenizer: Tokenizer, projection: Projection) -> usize {
+        let tools: Value = serde_json::from_str(canonical).unwrap();
+        let projected: Vec<Value> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| project_tool(t, projection))
+            .collect();
+        let text = Value::Array(projected).to_string();
+        let bpe = match tokenizer {
+            Tokenizer::O200k => tiktoken_rs::o200k_base_singleton(),
+            Tokenizer::Cl100k => tiktoken_rs::cl100k_base_singleton(),
+        };
+        bpe.encode_ordinary(&text).len()
+    }
 
     fn frame_row(
         seq: i64,
@@ -318,6 +540,7 @@ mod tests {
             client_info: None,
             server_info: None,
             command: "fake-server".into(),
+            dropped_records: 0,
         }
     }
 
@@ -391,8 +614,278 @@ mod tests {
         assert_eq!(tax.tools[0].name, "echo");
         assert!(tax.total_est_tokens > 0);
         assert!(tax.estimator.contains("o200k_base"));
+        assert_eq!(tax.estimator, "o200k_base/anthropic/v2 (estimate)");
+        assert_eq!(tax.tokenizer, Tokenizer::O200k);
+        assert_eq!(tax.projection, Projection::Anthropic);
+        assert_eq!(tax.method_version, CONTEXT_TAX_METHOD_VERSION);
         let text = format_stats_text(&stats);
         assert!(text.contains("context tax"));
         assert!(text.contains("o200k_base"));
+        assert!(text.contains("marginals"));
+    }
+
+    /// Golden context-tax test over a seeded two-server fleet (P2-6).
+    ///
+    /// The golden token numbers are pinned to the fixed `o200k_base` tokenizer,
+    /// so they only move if a tool definition or the estimation methodology
+    /// changes - exactly the drift a golden test should catch.
+    #[test]
+    fn context_tax_golden_multi_server() {
+        let dir =
+            std::env::temp_dir().join(format!("mcpflight-test-{}-context-tax", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fleet.db");
+        let _ = std::fs::remove_file(&path);
+
+        // Two servers, different tool ladders. `alpha` mixes both schema
+        // spellings: `inputSchema` (MCP-native) and `input_schema`.
+        // `beta` carries a long description so sizes genuinely differ.
+        let alpha_tools = r#"[
+            {"name":"alpha_read","description":"Read a text file from disk.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"File path."}},"required":["path"]}},
+            {"name":"alpha_write","description":"Write text to a file, replacing existing content.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}},
+            {"name":"alpha_tiny","description":"Ping.","inputSchema":{"type":"object","properties":{}}}
+        ]"#;
+        let beta_tools = r#"[
+            {"name":"beta_search","description":"Search the indexed corpus for documents matching a query and return the top hits.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Search query."},"limit":{"type":"integer","description":"Maximum hits."}},"required":["query"]}},
+            {"name":"beta_fetch","description":"Fetch a URL.","inputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}
+        ]"#;
+
+        let store = Store::open(&path).unwrap();
+        let alpha = store
+            .create_session("alpha-1", "alpha", "alpha-server", "stdio", 1_000)
+            .unwrap();
+        let beta = store
+            .create_session("beta-1", "beta", "beta-server", "stdio", 2_000)
+            .unwrap();
+        store
+            .insert_manifest(alpha, 1_100, "hash-alpha", alpha_tools, 0)
+            .unwrap();
+        store
+            .insert_manifest(beta, 2_100, "hash-beta", beta_tools, 0)
+            .unwrap();
+        store.end_session(alpha, 1_500).unwrap();
+        store.end_session(beta, 2_500).unwrap();
+        drop(store);
+
+        // Read them back the way `stats` does (read-only, fleet scan).
+        let loaded = load_sessions(&dir);
+        assert_eq!(loaded.len(), 2, "two seeded sessions must load");
+        let stats_for = |name: &str| {
+            loaded
+                .iter()
+                .find(|l| l.session.server_name == name)
+                .unwrap_or_else(|| panic!("session for {name} not loaded"))
+                .stats()
+        };
+        let alpha_tax = stats_for("alpha").context_tax.expect("alpha context tax");
+        let beta_tax = stats_for("beta").context_tax.expect("beta context tax");
+
+        // Estimator label and manifest identity are carried through verbatim.
+        assert_eq!(alpha_tax.estimator, "o200k_base/anthropic/v2 (estimate)");
+        assert_eq!(beta_tax.estimator, "o200k_base/anthropic/v2 (estimate)");
+        assert_eq!(alpha_tax.manifest_hash, "hash-alpha");
+        assert_eq!(beta_tax.manifest_hash, "hash-beta");
+
+        // Tools are sorted by descending marginal, ties by name.
+        assert_sorted_desc_then_name(&alpha_tax.tools);
+        assert_sorted_desc_then_name(&beta_tax.tools);
+        assert_eq!(alpha_tax.tools.len(), 3);
+        assert_eq!(beta_tax.tools.len(), 2);
+
+        // Marginals are not an allocation: their sum differs from the headline.
+        let alpha_sum: i64 = alpha_tax.tools.iter().map(|t| t.marginal_est_tokens).sum();
+        let beta_sum: i64 = beta_tax.tools.iter().map(|t| t.marginal_est_tokens).sum();
+        assert_ne!(alpha_sum, alpha_tax.total_est_tokens as i64);
+        assert_ne!(beta_sum, beta_tax.total_est_tokens as i64);
+
+        // GOLDEN values from the fixed o200k_base tokenizer + anthropic
+        // projection + method v2 (whole-manifest headline, anchored marginals).
+        assert_eq!(alpha_tax.total_est_tokens, 114);
+        assert_eq!(beta_tax.total_est_tokens, 97);
+        let fleet_sum = alpha_tax.total_est_tokens + beta_tax.total_est_tokens;
+        assert_eq!(fleet_sum, 211, "fleet context tax = sum over sessions");
+
+        // GOLDEN marginals, in report order (descending marginal, name asc).
+        let alpha_marginals: Vec<(&str, i64)> = alpha_tax
+            .tools
+            .iter()
+            .map(|t| (t.name.as_str(), t.marginal_est_tokens))
+            .collect();
+        assert_eq!(
+            alpha_marginals,
+            vec![("alpha_write", 50), ("alpha_read", 43), ("alpha_tiny", 24)]
+        );
+        let beta_marginals: Vec<(&str, i64)> = beta_tax
+            .tools
+            .iter()
+            .map(|t| (t.name.as_str(), t.marginal_est_tokens))
+            .collect();
+        assert_eq!(
+            beta_marginals,
+            vec![("beta_search", 63), ("beta_fetch", 35)]
+        );
+
+        // The golden headline is an independent whole-array count, not the
+        // marginal sum (117 vs 114, 98 vs 97).
+        assert_eq!(
+            alpha_tax.total_est_tokens,
+            independent_count(alpha_tools, Tokenizer::O200k, Projection::Anthropic)
+        );
+        assert_eq!(
+            beta_tax.total_est_tokens,
+            independent_count(beta_tools, Tokenizer::O200k, Projection::Anthropic)
+        );
+
+        // Projection: raw keeps the whole tool object, so its whole-manifest
+        // total is at least the anthropic subset's, and every anthropic field
+        // value survives in the raw object.
+        let alpha_manifest = loaded
+            .iter()
+            .find(|l| l.session.server_name == "alpha")
+            .unwrap()
+            .manifests
+            .last()
+            .unwrap();
+        let raw_tax =
+            context_tax_for_manifest_with(alpha_manifest, Tokenizer::O200k, Projection::Raw)
+                .expect("raw projection");
+        let golden_tools: Value = serde_json::from_str(alpha_tools).unwrap();
+        for tool in golden_tools.as_array().unwrap() {
+            let subset = project_tool(tool, Projection::Anthropic).to_string();
+            let raw = project_tool(tool, Projection::Raw).to_string();
+            for value in serde_json::from_str::<Value>(&subset)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .values()
+            {
+                assert!(
+                    raw.contains(&value.to_string()),
+                    "anthropic value {value} missing from raw {raw}"
+                );
+            }
+        }
+        assert!(
+            raw_tax.total_est_tokens >= alpha_tax.total_est_tokens,
+            "raw={} anthropic={}",
+            raw_tax.total_est_tokens,
+            alpha_tax.total_est_tokens
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(dir.join("fleet.db-wal"));
+        let _ = std::fs::remove_file(dir.join("fleet.db-shm"));
+    }
+
+    /// A two-tool manifest used by the tokenizer/marginal/projection tests.
+    fn sample_manifest() -> ManifestRow {
+        ManifestRow {
+            rowid: 1,
+            session_id: 1,
+            ts_us: 0,
+            hash: "sample".into(),
+            canonical: r#"[{"name":"read","description":"Read a text file from disk.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"File path."}},"required":["path"]}},{"name":"write","description":"Write text to a file, replacing existing content.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}]"#.into(),
+            est_tokens: 0,
+        }
+    }
+
+    #[test]
+    fn tokenizer_parse_roundtrip() {
+        for t in [Tokenizer::O200k, Tokenizer::Cl100k] {
+            assert_eq!(Tokenizer::parse(t.as_str()), Some(t));
+        }
+        assert_eq!(Tokenizer::parse("gpt2"), None);
+        assert_eq!(Tokenizer::default(), Tokenizer::O200k);
+        for p in [Projection::Anthropic, Projection::Raw] {
+            assert_eq!(Projection::parse(p.as_str()), Some(p));
+        }
+        assert_eq!(Projection::parse("openai"), None);
+        assert_eq!(Projection::default(), Projection::Anthropic);
+    }
+
+    #[test]
+    fn cl100k_differs_from_o200k() {
+        let manifest = sample_manifest();
+        let o200k =
+            context_tax_for_manifest_with(&manifest, Tokenizer::O200k, Projection::Anthropic)
+                .expect("o200k tax");
+        let cl100k =
+            context_tax_for_manifest_with(&manifest, Tokenizer::Cl100k, Projection::Anthropic)
+                .expect("cl100k tax");
+
+        // Different BPE merges, same manifest: the numbers must differ.
+        assert_ne!(o200k.total_est_tokens, cl100k.total_est_tokens);
+        // Each headline equals an independent whole-manifest count.
+        assert_eq!(
+            o200k.total_est_tokens,
+            independent_count(&manifest.canonical, Tokenizer::O200k, Projection::Anthropic)
+        );
+        assert_eq!(
+            cl100k.total_est_tokens,
+            independent_count(
+                &manifest.canonical,
+                Tokenizer::Cl100k,
+                Projection::Anthropic
+            )
+        );
+        // Every surfaced number is labeled with its tokenizer/projection/version.
+        assert_eq!(o200k.estimator, "o200k_base/anthropic/v2 (estimate)");
+        assert_eq!(cl100k.estimator, "cl100k_base/anthropic/v2 (estimate)");
+        assert_eq!(o200k.method_version, CONTEXT_TAX_METHOD_VERSION);
+    }
+
+    #[test]
+    fn marginals_are_anchored_not_an_allocation() {
+        let manifest = sample_manifest();
+        let tax = context_tax_for_manifest_with(&manifest, Tokenizer::O200k, Projection::Anthropic)
+            .expect("tax");
+        assert!(tax.tools.len() >= 2, "need a multi-tool manifest");
+
+        let tools: Value = serde_json::from_str(&manifest.canonical).unwrap();
+        let tools = tools.as_array().unwrap();
+        let anchor = Tokenizer::O200k.count("[]");
+        for cost in &tax.tools {
+            let tool = tools
+                .iter()
+                .find(|t| t.get("name").and_then(Value::as_str) == Some(cost.name.as_str()))
+                .expect("reported tool exists");
+            let single = Tokenizer::O200k
+                .count(&Value::Array(vec![project_tool(tool, Projection::Anthropic)]).to_string());
+            assert_eq!(cost.marginal_est_tokens, single as i64 - anchor as i64);
+        }
+
+        // Marginals overlap in the shared framing: they do not add up.
+        let sum: i64 = tax.tools.iter().map(|t| t.marginal_est_tokens).sum();
+        assert_ne!(sum, tax.total_est_tokens as i64);
+    }
+
+    #[test]
+    fn raw_projection_contains_anthropic_fields() {
+        let manifest = sample_manifest();
+        let anthropic =
+            context_tax_for_manifest_with(&manifest, Tokenizer::O200k, Projection::Anthropic)
+                .expect("anthropic tax");
+        let raw = context_tax_for_manifest_with(&manifest, Tokenizer::O200k, Projection::Raw)
+            .expect("raw tax");
+
+        let tools: Value = serde_json::from_str(&manifest.canonical).unwrap();
+        for tool in tools.as_array().unwrap() {
+            let subset = project_tool(tool, Projection::Anthropic);
+            let full = project_tool(tool, Projection::Raw);
+            let full_text = full.to_string();
+            for (key, value) in subset.as_object().unwrap() {
+                assert!(
+                    full_text.contains(&value.to_string()),
+                    "anthropic {key} value {value} missing from raw {full_text}"
+                );
+            }
+        }
+        // Raw can only add tokens, so its headline is at least the subset's.
+        assert!(
+            raw.total_est_tokens >= anthropic.total_est_tokens,
+            "raw={} anthropic={}",
+            raw.total_est_tokens,
+            anthropic.total_est_tokens
+        );
     }
 }

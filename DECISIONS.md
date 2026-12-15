@@ -187,3 +187,259 @@ Status: `PROPOSED | ACCEPTED | SUPERSEDED`
      MSRV note: local toolchain here is 1.100.1; declared MSRV stays 1.89.
 - **Consequences**: D-002's "rmcp for replay" mitigation is superseded by (1); the
   byte-faithful principle it was protecting is strengthened, not weakened.
+
+## D-018 - Replay CI gate semantics (P3-2)
+- **Status**: ACCEPTED
+- **Date**: 2026-12-15
+- **Context**: `--fail-on-error` and `--max-latency-ms` need precise meanings before
+  they can gate CI. Ambiguous points: what counts as an "error" response, and whether
+  the latency budget covers the whole recording or only what this replay run served.
+- **Decision**:
+  1. An error is a served recorded response whose stored `is_error` flag is set
+     (JSON-RPC error **or** tool result with `isError: true`), plus any mock-generated
+     JSON-RPC error (unmatched request, or matched request with no recorded response).
+  2. `--max-latency-ms N` trips when the maximum `latency_us` over recorded responses
+     **served in this run** is strictly greater than `N * 1000` µs.
+  3. Gates are evaluated after stdin EOF, combine with OR, and yield exit 1; usage
+     errors stay exit 2; no flags keeps exit 0.
+  4. Gate tests use `std::process::Command` with `CARGO_BIN_EXE_*` instead of
+     `assert_cmd` (no new dependency, no network fetch).
+- **Consequences**: The gate reflects the exchanges actually replayed; for a full
+  replay it equals the session-wide max. Latency of unserved recorded frames is
+  deliberately ignored. `docs/FIX_STATUS.yaml` P3-2 tracks the implementation.
+
+## D-019 - Redaction matching: token boundaries, segment windows, structure-preserving keys
+- **Status**: ACCEPTED
+- **Date**: 2026-12-15
+- **Context**: `src/redact.rs` had three defects: `sk-` matched inside ordinary words
+  (`risk-assessment` -> `ri[REDACTED]`); values under credential-looking keys were
+  replaced wholesale, so a tool parameter named `token` lost its entire JSON schema;
+  and substring key matching flagged `max_tokens`/`tokenizer` while missing compound
+  names whose sensitive word was not last (`password_hash`, `authorization_header`).
+- **Options**:
+  - Keep substring matching and wholesale replacement: maximal redaction, but it
+    destroys the recorded payload's debuggability and still misses nothing? (it
+    over-redacts rather than under-redacts).
+  - Regex-based detection: more expressive, but adds heuristics/dependencies and
+    still needs a key policy.
+  - Boundary + charset gating for value shapes, any-window segment matching with
+    camelCase normalization for keys, structure-preserving container redaction
+    (chosen).
+- **Decision**:
+  1. Prefixed token shapes match only at a token boundary (preceding byte not ASCII
+     alphanumeric, `_` or `-`); the ambiguous `sk-` family additionally requires a
+     digit or uppercase letter in the body and the existing minimum length.
+     PEM/Bearer/JWT keep their own rules.
+  2. `normalize_key` splits camelCase (including acronym runs), lowercases and maps
+     `-`/`.` to `_`. A key is sensitive when **any** 1- or 2-segment window is on the
+     denylist (`token`, `secret`, `password`, `passwd`, `api_key`, `apikey`,
+     `authorization`, `cookie`, `private_key`, `credential`, `credentials`,
+     `access_token`, `refresh_token`, `client_secret`).
+  3. Under a sensitive key, scalars become `[REDACTED]`; containers are traversed:
+     nested sensitive keys keep applying, schema-structural strings (`type`,
+     `description`, `title`, `format`, `pattern`, `required`, `$ref`, `$schema`)
+     survive but are still run through `scrub_text`, and every other string leaf is
+     masked.
+- **Consequences**: Schemas stay inspectable, fixtures keep redacting, and
+  compound/camelCase keys are covered. Accepted **over-redaction**:
+  `cookie_consent` matches `cookie` - the safe direction. Remaining
+  **under-redaction**: short `sk-` bodies without a digit/uppercase, and keys that
+  spell a sensitive word without a segment boundary (`secrecy`). Preserved
+  `description`/`title` text can still carry non-token-shaped secrets, and
+  numbers/bools inside containers are preserved. Redaction remains a strong
+  default, not a guarantee (README / threat model T1).
+
+## D-020 - Invalid UTF-8 is recorded lossily, never dropped
+- **Status**: ACCEPTED
+- **Date**: 2026-12-15
+- **Context**: The relay pump used `BufRead::read_line(&mut String)`. On a line
+  containing invalid UTF-8 it returned `Err(InvalidData)` and ended the loop,
+  silently truncating the rest of the stream and closing child stdin early - a
+  capture shim must forward arbitrary bytes. Parsing also ran on the pump thread,
+  delaying the next read (ARCHITECTURE §2.5: nothing slow on the forwarding path).
+- **Options**:
+  - Drop/stop on invalid UTF-8: never acceptable for a transparent relay.
+  - Forward raw bytes only, skip recording invalid lines: loses evidence.
+  - Forward raw bytes and record them lossily: chosen.
+- **Decision**:
+  1. `pump` reads and forwards raw bytes (`read_until(b'\n', &mut Vec<u8>)`,
+     `write_all` + `flush`) and only then hands a copy to the bounded recorder
+     channel; no parsing or UTF-8 validation happens on the pump thread.
+  2. `RecItem` carries the raw line bytes plus `ts_us`/`direction`; parsing happens
+     in the writer thread (`Recorder::process_one`).
+  3. `Frame::parse_bytes` delegates valid UTF-8 to `Frame::parse`; invalid UTF-8
+     yields `kind=invalid`, `raw` = the lossy UTF-8 rendering, and `payload_bytes`
+     = the original byte length. Empty/whitespace-only lines are still skipped.
+- **Consequences**: The relay is byte-faithful for arbitrary input and cannot
+  stall the agent on parsing. Recorded `raw` for invalid lines is a lossy
+  rendering (U+FFFD), so byte-exact reproduction of those lines is only possible
+  from the forwarded stream, not the database; `payload_bytes` remains truthful.
+  Redaction and manifest/metadata capture operate on the lossy text, which is
+  acceptable because such lines are not valid JSON-RPC anyway.
+
+## D-021 - Verify matching is redaction-aware
+- **Status**: ACCEPTED
+- **Date**: 2026-12-15
+- **Context**: `verify --live` diffed the live response against the recorded one,
+  but recordings are redacted at capture time (`[REDACTED]` placeholders) while
+  the live server returns raw values. Every response that ever contained a
+  secret was therefore reported as `differed` forever, making live verification
+  useless on realistic servers.
+- **Options**:
+  - Compare raw bytes only: simple, but permanent false diffs for any redacted field.
+  - Ignore secret-looking fields entirely: hides real behavior changes in those fields.
+  - Re-redact the live response and compare (chosen): the same deterministic policy
+    that produced the recording is applied to the live side.
+- **Decision**: A response matches when
+  `canonical_stripped(actual) == canonical_stripped(expected)`, or when
+  `canonical_stripped(redact_line(actual, RedactPolicy::Redacted)) ==
+  canonical_stripped(expected)`. `matched` counts both;
+  `matched_after_redaction` tracks the fallback subset. Ids are matched
+  numerically or as strings (`1` vs `"1"`). Shutdown after stdin EOF is bounded
+  (5 s, then kill) instead of an unbounded `wait()`.
+- **Consequences**: Responses carrying secrets now verify as matched instead of
+  differed. The fallback can only bridge spans replaced by `[REDACTED]`, so any
+  other field difference still fails. Residual false-positive: a server that
+  legitimately returns the literal text `[REDACTED]` where the live value is a
+  different secret would match. Under-redaction (a secret the redactor misses)
+  still shows as a diff, which is the safe direction. Process-tree termination
+  remains a separate item (F-08).
+
+## D-022 - Replay matching is semantic, not textual
+- **Status**: ACCEPTED
+- **Date**: 2026-12-15
+- **Context**: Mock replay matched requests by an exact string key of method + raw
+  params. Real sessions failed to replay because `_meta` carries per-run progress
+  tokens/trace ids, handshake `clientInfo` names the client process, and redacted
+  recordings contain `"[REDACTED]"` where the live client sends a real secret.
+- **Options**:
+  - Keep exact string keys and document the misses.
+  - Parse both sides and compare structurally with explicit normalizations (chosen).
+  - Fuzzy/heuristic matching.
+- **Decision**: Compare method + params structurally; strip `_meta` on both sides;
+  ignore `clientInfo` for `initialize`/`server/discover`; treat a recorded
+  `"[REDACTED]"` string as a wildcard for any incoming value (objects by key set,
+  arrays by length). Keep strict recorded-order consumption, first unused match
+  wins. Server notifications are anchored to the in-flight exchange (`pre` vs
+  `mid`) and emitted before its response.
+- **Consequences**: Replays survive volatile metadata and redaction; a redacted
+  argument matches any live secret, so replay cannot distinguish two calls that
+  differ only in a redacted field (strict order resolves repeats). Concurrent
+  overlapping requests attribute notifications to the newest unanswered exchange
+  - a documented limitation. Non-UTF-8 client input is skipped via
+  `Frame::parse_bytes` instead of terminating the mock.
+
+## D-023 - Session readers open SQLite read-only
+- **Status**: ACCEPTED
+- **Date**: 2026-12-15
+- **Context**: ARCHITECTURE §2.4 says readers (stats/TUI/sessions) open the store
+  read-only, but `Store::open_existing` opened read-write, so listing sessions
+  could create WAL files and take write locks on a live capture.
+- **Decision**: `open_existing` uses `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`.
+  Read-only connections were verified to work for WAL sessions both after close
+  and while a writer holds the `-shm`. The one code path that must write after
+  reopening a store (recording `ended_at_us` at session end in `relay::wrap`)
+  explicitly opens read-write via `Store::open`.
+- **Consequences**: Aggregation commands cannot mutate recordings. Any future
+  reader that needs to checkpoint or write must reopen read-write and say so.
+  `tests/e2e_wrap.rs` asserts the session is marked `ended`, guarding the writer
+  exception. OTLP pushes are also time-bounded (3 s connect, 10 s read/write) so a
+  silent collector cannot hang the CLI.
+
+## D-024 - Wrap shutdown is flag-driven; dropped records are persisted
+- **Status**: ACCEPTED
+- **Date**: 2026-12-15
+- **Context**: `wrap` joined the client->server pump before waiting for the child,
+  so a server that died while the client kept stdin open hung forever. Ctrl-C
+  killed the process before the recorder's last batch was committed or the
+  session marked ended, and the drop counter existed only on stderr.
+- **Options**:
+  - Keep joining pumps and rely on process exit (loses the last batch/session end).
+  - Poll the child plus an `AtomicBool` shutdown flag set by `ctrlc`, with a
+    `recv_timeout` writer that drains and finishes (chosen).
+  - Move the relay to an async runtime (larger change, not needed).
+- **Decision**: Install one `ctrlc` handler per process that stores an
+  `Arc<AtomicBool>`. The main loop polls `child.try_wait()` every 50 ms, preserves
+  the 5 s grace after client EOF, and kills the direct child on flag or timeout.
+  Only the server->client pump is always joined; a stdin pump that has not
+  reached EOF is detached and reaped at process exit. The writer observes the
+  flag with `recv_timeout`, drains queued frames with `try_recv`, commits them,
+  marks the session ended, and persists `sessions.dropped_records`. `wrap`
+  returns 130 on interrupt, otherwise the child's code.
+- **Consequences**: Ctrl-C flushes the last batch and closes the session; a
+  crashed server no longer hangs `wrap`. Old session files migrate in place on
+  writer open; read-only readers report 0 for the missing column (D-023
+  preserved). Whole-process-tree termination remains F-08, and delivering a real
+  console Ctrl-C is manual-only coverage - the flag-driven path it triggers is
+  unit-tested directly.
+
+## D-025 - Process-tree termination: Job Object on Windows, process group on Unix
+- **Status**: ACCEPTED
+- **Date**: 2026-12-15
+- **Context**: `wrap` used `Child::kill`, which signals only the direct child.
+  A wrapped MCP server that spawns helpers (node workers, shell wrappers, tool
+  subprocesses) left them running after wrap exited. P1-1's Windows acceptance
+  criterion explicitly required the whole tree to die.
+- **Options**:
+  - `taskkill /T /F` on Windows: external tool, races on pid reuse, no lifetime
+    guarantee.
+  - Adopt `tokio-process-tools`: pulls an async runtime and a large dependency
+    for one call.
+  - Hand-rolled `ProcessTree`: anonymous Job Object with
+    `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` on Windows, own process group +
+    `SIGKILL(-pid)` on Unix (chosen).
+- **Decision**: New `src/tree.rs` owns the tree for the wrap lifetime. Windows:
+  set `KILL_ON_JOB_CLOSE` before spawn, `AssignProcessToJobObject` immediately
+  after, `TerminateJobObject` on interrupt/timeout, and keep the job handle alive
+  so closing it reaps leftovers. Unix: `CommandExt::process_group(0)` before
+  spawn, then kill the group. Other platforms fall back to `Child::kill`.
+  `verify.rs`'s `wait_or_kill` is intentionally unchanged.
+- **Consequences**: Whole-tree kill on both supported OS families; two
+  target-specific direct deps (`windows-sys`, `libc`) already in the graph.
+  Assignment happens after `CreateProcess`, so a grandchild forked in that tiny
+  window escapes the job (the same caveat `tokio-process-tools` documents). If
+  job creation/assignment fails (e.g. an outer job with UI limits), termination
+  degrades to the old direct-child kill. The Unix path differs: the group is
+  killed only on `terminate` (drop does nothing), and descendants that
+  `setsid` escape; on Windows, job membership is inherited automatically and
+  `KILL_ON_JOB_CLOSE` reaps leftovers when the handle drops. Tests cover a real
+  grandchild kill on Windows and Unix plus a simple-child terminate.
+
+## D-026 - v0 TUI is a static timeline viewer
+- **Status**: ACCEPTED
+- **Date**: 2026-12-15
+- **Context**: P2-4 planned a merged timeline with a live tail and a detail pane.
+  Live tail means re-reading stores while a capture process writes them; the
+  detail pane needs a selection model. Neither is needed to answer the v0
+  questions, and interactive behavior is manual-only coverage.
+- **Decision**: v0's `tui` renders a merged static timeline from the sessions
+  loaded at launch, with `/` filter and j/k/g/G scrolling. Live tail and the
+  detail pane are deferred. Docs call it a timeline viewer, not "live".
+- **Consequences**: Users see session data as of launch (a running session
+  appears as of its last committed batch). Revisit when the store exposes a tail
+  API. Recorded because the deferral previously lived only in the ledger and a
+  code comment.
+
+## D-027 - Context tax method v2: whole-manifest headline + anchored marginals
+- **Status**: ACCEPTED
+- **Date**: 2026-12-15
+- **Context**: Per-tool summation double-counts shared tool-use framing, and
+  tokenizer merges across boundaries make it directionally wrong; the v1 number
+  also had no label tying it to a tokenizer or projection.
+- **Options**:
+  1. Sum isolated per-tool counts (simple, biased).
+  2. Whole-manifest count as headline; per-tool values as anchored marginals
+     `count([tool]) - count([])`.
+  3. Whole-manifest count plus a proportional allocation of the total.
+- **Decision**: (2). The headline is the token count of the entire canonical
+  tools array as sent. Marginals are a diagnostic breakdown only: signed, may be
+  negative, and never sum to the headline. Add `Tokenizer {O200k, Cl100k}`
+  (default O200k) and `Projection {Anthropic, Raw}` (default Anthropic), label
+  every number `encoding/projection/vN (estimate)`, and bump
+  `CONTEXT_TAX_METHOD_VERSION` whenever the method changes. The recorder keeps
+  the o200k default; selection is a stats/CLI concern.
+- **Consequences**: Two context-tax numbers are only comparable when their
+  labels match. Golden tests pin both headline and marginals (alpha 114, beta 97,
+  fleet 211; marginal sums 117/98 differ by design). Existing readers that look
+  for "o200k_base" keep working. `benches/context_tax.rs` records the tokenizer
+  cost (50 tools: o200k ~3.0 ms, cl100k ~4.7 ms).

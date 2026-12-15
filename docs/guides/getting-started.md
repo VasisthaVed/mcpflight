@@ -80,10 +80,11 @@ mcpflight export <session-prefix> --format otel                    # OTel spans 
 mcpflight replay <session-prefix>                                  # SAFE mock replay (no upstream)
 ```
 
-`replay` serves the recording as a mock MCP server — the real server never
+`replay` serves the recording as a mock MCP server - the real server never
 runs, so nothing can be sent, deleted, or charged twice. Use it to
-reproduce a failure deterministically in CI:
-`replay` exits non-zero semantics are documented per-command `--help`.
+reproduce a failure deterministically in CI: `replay` exits non-zero only
+when a gate flag trips (`--fail-on-error`, `--max-latency-ms <N>`); see
+`mcpflight replay --help`.
 
 ## Live verify (careful)
 

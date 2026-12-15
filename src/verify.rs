@@ -10,12 +10,13 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::redact::{RedactPolicy, redact_line};
 use crate::stats::{LoadedSession, frame_tool_name};
 use crate::store::{FrameRow, Result};
 
@@ -26,10 +27,17 @@ pub struct VerifyOptions {
 }
 
 /// Outcome of a live verify run.
+///
+/// `matched` counts every response that matched the recording, including the
+/// ones that only matched after re-redacting the live response;
+/// `matched_after_redaction` is the subset of `matched` that needed that
+/// fallback. `matched + differed` still covers every checked request.
 #[derive(Debug, Default)]
 pub struct VerifyReport {
     pub checked: usize,
     pub matched: usize,
+    /// Subset of `matched` that matched only after redacting the live response.
+    pub matched_after_redaction: usize,
     pub differed: usize,
     pub skipped_mutating: usize,
     pub missing_response: usize,
@@ -84,6 +92,65 @@ fn canonical_stripped(raw: &str) -> String {
             v.to_string()
         }
         Err(_) => raw.to_string(),
+    }
+}
+
+/// How a live response compares to the recorded (expected) one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponseMatch {
+    /// Identical after canonicalization.
+    Exact,
+    /// Identical once the live response is redacted the way the recording was
+    /// at capture time (the recording stores `[REDACTED]` placeholders).
+    AfterRedaction,
+    /// A real behavioral difference.
+    Different,
+}
+
+/// Compare a live response with the recorded one.
+///
+/// The recording was redacted at capture time, so a response that carried a
+/// secret then is stored with `[REDACTED]` placeholders while the live server
+/// returns the raw secret. A response therefore matches if it is equal as-is,
+/// or if redacting the live response makes it equal. The fallback can only
+/// bridge spans the redactor replaces with a placeholder, so a difference in
+/// any other field still counts as a difference.
+fn compare_response(expected_raw: &str, actual_raw: &str) -> ResponseMatch {
+    let expected = canonical_stripped(expected_raw);
+    if canonical_stripped(actual_raw) == expected {
+        return ResponseMatch::Exact;
+    }
+    let redacted = redact_line(actual_raw, RedactPolicy::Redacted);
+    if canonical_stripped(&redacted) == expected {
+        return ResponseMatch::AfterRedaction;
+    }
+    ResponseMatch::Different
+}
+
+/// Whether a response id matches the id we sent, accepting servers that echo
+/// numeric ids as strings (`1` vs `"1"`).
+fn response_id_matches(v: &Value, sent_id: i64) -> bool {
+    let Some(id) = v.get("id") else {
+        return false;
+    };
+    *id == serde_json::json!(sent_id) || *id == serde_json::json!(sent_id.to_string())
+}
+
+/// Wait for `child` up to `timeout`, then kill and reap it.
+///
+/// A server that ignores stdin EOF would make a plain `wait()` hang forever;
+/// this bounds shutdown to `timeout` (plus the kill/reap itself).
+fn wait_or_kill(child: &mut Child, timeout: Duration) -> std::io::Result<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            return child.wait();
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -200,7 +267,7 @@ pub fn verify_live(
                     let Ok(v) = serde_json::from_str::<Value>(&line) else {
                         continue;
                     };
-                    if v.get("id").and_then(Value::as_i64) == Some(sent_id) {
+                    if response_id_matches(&v, sent_id) {
                         actual_raw = Some(line);
                         break;
                     }
@@ -212,10 +279,13 @@ pub fn verify_live(
 
         report.checked += 1;
         match actual_raw {
-            Some(actual) => {
-                if canonical_stripped(&actual) == canonical_stripped(&expected.raw) {
+            Some(actual) => match compare_response(&expected.raw, &actual) {
+                ResponseMatch::Exact => report.matched += 1,
+                ResponseMatch::AfterRedaction => {
                     report.matched += 1;
-                } else {
+                    report.matched_after_redaction += 1;
+                }
+                ResponseMatch::Different => {
                     report.differed += 1;
                     if report.diffs.len() < 10 {
                         report.diffs.push(format!(
@@ -225,7 +295,7 @@ pub fn verify_live(
                         ));
                     }
                 }
-            }
+            },
             None => {
                 report.differed += 1;
                 if report.diffs.len() < 10 {
@@ -240,7 +310,7 @@ pub fn verify_live(
     }
 
     drop(child_stdin);
-    let _ = child.wait();
+    let _ = wait_or_kill(&mut child, Duration::from_secs(5));
     Ok(report)
 }
 
@@ -302,6 +372,7 @@ mod tests {
                 client_info: None,
                 server_info: None,
                 command: "fake".into(),
+                dropped_records: 0,
             },
             frames: vec![],
             manifests: vec![ManifestRow {
@@ -316,5 +387,63 @@ mod tests {
         let map = read_only_map(&loaded);
         assert_eq!(map.get("echo"), Some(&true));
         assert_eq!(map.get("send_email"), Some(&false));
+    }
+
+    #[test]
+    fn redacted_recording_matches_live_secret_but_real_diff_still_differs() {
+        // The recording was redacted at capture time; the live server returns
+        // the raw secret. Re-redacting the live response must bridge that.
+        let expected = r#"{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"[REDACTED]"}],"token":"[REDACTED]"}}"#;
+        let actual = r#"{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"sk-1234567890abcdef"}],"token":"sk-1234567890abcdef"}}"#;
+        assert_eq!(
+            compare_response(expected, actual),
+            ResponseMatch::AfterRedaction
+        );
+
+        // Same redaction, but a non-secret field changed: still a difference.
+        let expected =
+            r#"{"id":8,"result":{"content":[{"type":"text","text":"[REDACTED]"}],"status":"ok"}}"#;
+        let actual = r#"{"id":8,"result":{"content":[{"type":"text","text":"sk-1234567890abcdef"}],"status":"failed"}}"#;
+        assert_eq!(compare_response(expected, actual), ResponseMatch::Different);
+
+        // Unchanged responses are an exact match, not a redaction match.
+        assert_eq!(compare_response(expected, expected), ResponseMatch::Exact);
+    }
+
+    #[test]
+    fn response_id_matches_numeric_and_string_echoes() {
+        let numeric: Value = serde_json::json!({"id": 3, "result": {}});
+        let string: Value = serde_json::json!({"id": "3", "result": {}});
+        assert!(response_id_matches(&numeric, 3));
+        assert!(response_id_matches(&string, 3));
+        assert!(!response_id_matches(&numeric, 4));
+        assert!(!response_id_matches(&serde_json::json!({"result": {}}), 3));
+    }
+
+    #[test]
+    fn wait_or_kill_returns_within_timeout_for_long_running_child() {
+        #[cfg(windows)]
+        let mut child = Command::new("cmd")
+            .args(["/c", "ping", "-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleeper");
+        #[cfg(not(windows))]
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleeper");
+
+        let start = std::time::Instant::now();
+        let status = wait_or_kill(&mut child, Duration::from_millis(300)).expect("wait_or_kill");
+        let elapsed = start.elapsed();
+        assert!(!status.success(), "killed child must not exit successfully");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "wait_or_kill took {elapsed:?}, expected ~300ms"
+        );
     }
 }
