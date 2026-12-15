@@ -37,7 +37,7 @@ with a terminal-native UI. It never sends your prompts or tool results anywhere.
 ## Quickstart (from source)
 
 ```sh
-git clone https://github.com/mcpflight/mcpflight
+git clone https://github.com/VasisthaVed/mcpflight
 cd mcpflight
 cargo install --path .
 

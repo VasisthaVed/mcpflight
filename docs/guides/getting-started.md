@@ -16,7 +16,7 @@ $env:CFLAGS = "-D_WIN32_WINNT=0x0601"
 MSVC on Windows and the default toolchains on Linux/macOS need nothing extra.
 
 ```sh
-git clone https://github.com/mcpflight/mcpflight
+git clone https://github.com/VasisthaVed/mcpflight
 cd mcpflight
 cargo install --path .
 mcpflight --version

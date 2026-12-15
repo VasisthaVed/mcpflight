@@ -6,7 +6,7 @@ rust-version = "1.89"
 description = "Observability for MCP: capture, measure, and replay Model Context Protocol traffic between AI agents and their tools"
 license = "MIT OR Apache-2.0"
 authors = ["Vasistha Ved"]
-repository = "https://github.com/mcpflight/mcpflight"
+repository = "https://github.com/VasisthaVed/mcpflight"
 keywords = ["mcp", "observability", "llm", "agents", "tracing"]
 categories = ["command-line-utilities"]
 
