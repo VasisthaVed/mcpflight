@@ -1,0 +1,272 @@
+//! Newline-delimited JSON-RPC 2.0 frame parsing for the MCP stdio transport.
+//!
+//! Parsing is permissive by design: unknown fields and methods are preserved
+//! in `raw`, because a capture tool must never reject traffic it does not
+//! understand. See `docs/design/ARCHITECTURE.md` §2.3 (pairing) and D-011.
+
+use serde_json::Value;
+
+/// Direction a frame traveled on the wire, relative to the proxy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// MCP client (agent/host) → MCP server.
+    ClientToServer,
+    /// MCP server → MCP client (agent/host).
+    ServerToClient,
+}
+
+impl Direction {
+    /// Stable text form stored in the session database.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Direction::ClientToServer => "c2s",
+            Direction::ServerToClient => "s2c",
+        }
+    }
+}
+
+/// Classification of a single JSON-RPC frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameKind {
+    /// Has both `method` and `id`.
+    Request,
+    /// Has `method` but no `id` (fire-and-forget).
+    Notification,
+    /// Has `id` and `result`, no `method`.
+    Response,
+    /// Has `id` and `error`, no `method`.
+    Error,
+    /// Not valid JSON-RPC (unparseable, or missing required members).
+    Invalid,
+}
+
+/// JSON-RPC request identifier. IDs are sender-scoped: a response pairs with
+/// the most recent unanswered request carrying the same ID in the opposite
+/// direction (see ARCHITECTURE §2.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RpcId {
+    /// Numeric id, e.g. `1`.
+    Number(i64),
+    /// String id, e.g. `"abc"`.
+    Str(String),
+    /// Explicit `null` id.
+    Null,
+}
+
+impl RpcId {
+    /// Canonical text encoding stored in the database: numbers bare (`1`),
+    /// strings JSON-quoted (`"abc"`), null as `null`.
+    pub fn as_text(&self) -> String {
+        match self {
+            RpcId::Number(n) => n.to_string(),
+            RpcId::Str(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string()),
+            RpcId::Null => "null".to_string(),
+        }
+    }
+
+    fn from_value(value: &Value) -> RpcId {
+        match value {
+            Value::Number(n) => n
+                .as_i64()
+                .map_or_else(|| RpcId::Str(n.to_string()), RpcId::Number),
+            Value::String(s) => RpcId::Str(s.clone()),
+            _ => RpcId::Null,
+        }
+    }
+}
+
+/// One captured frame. `raw` is the exact line as seen on the wire, minus the
+/// trailing newline, so recordings are byte-faithful.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    /// Traveling direction relative to the proxy.
+    pub direction: Direction,
+    /// Frame classification.
+    pub kind: FrameKind,
+    /// JSON-RPC method name (`tools/call`, `tools/list`, ...), if any.
+    pub method: Option<String>,
+    /// Request identifier, if the frame carries one.
+    pub rpc_id: Option<RpcId>,
+    /// Exact frame text as received (newline stripped).
+    pub raw: String,
+    /// Length of `raw` in bytes.
+    pub payload_bytes: usize,
+    /// `result.resultType` when present (MRTR `input_required`, ...).
+    pub result_type: Option<String>,
+    /// JSON-RPC error code when `kind == Error`.
+    pub error_code: Option<i64>,
+    /// True when a tool result carries `isError: true`.
+    pub tool_is_error: bool,
+}
+
+impl Frame {
+    /// Parse one line. Returns `None` for empty/whitespace-only lines, which
+    /// carry no frame. Malformed JSON yields a [`FrameKind::Invalid`] frame
+    /// rather than an error: capture must record everything, even garbage.
+    pub fn parse(direction: Direction, line: &str) -> Option<Frame> {
+        let raw = line.trim_end_matches(['\r', '\n']);
+        if raw.trim().is_empty() {
+            return None;
+        }
+        let payload_bytes = raw.len();
+        let base = Frame {
+            direction,
+            kind: FrameKind::Invalid,
+            method: None,
+            rpc_id: None,
+            raw: raw.to_string(),
+            payload_bytes,
+            result_type: None,
+            error_code: None,
+            tool_is_error: false,
+        };
+        match serde_json::from_str(raw) {
+            Ok(value) => Some(base.with_parsed(&value)),
+            // Unparseable input is still captured, as an Invalid frame:
+            // a recorder must never drop evidence of garbage on the wire.
+            Err(_) => Some(base),
+        }
+    }
+
+    fn with_parsed(mut self, value: &Value) -> Frame {
+        self.method = value
+            .get("method")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        self.rpc_id = value.get("id").map(RpcId::from_value);
+
+        self.kind = match (&self.method, &self.rpc_id, value.get("error")) {
+            (Some(_), Some(_), _) => FrameKind::Request,
+            (Some(_), None, _) => FrameKind::Notification,
+            (None, _, Some(_)) => FrameKind::Error,
+            (None, Some(_), None) => FrameKind::Response,
+            (None, None, None) => FrameKind::Invalid,
+        };
+
+        self.result_type = value
+            .get("result")
+            .and_then(|r| r.get("resultType"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        self.error_code = value
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_i64);
+        self.tool_is_error = value
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self
+    }
+
+    /// True for JSON-RPC errors and tool-level errors (`isError: true`).
+    pub fn is_error(&self) -> bool {
+        self.kind == FrameKind::Error || self.tool_is_error
+    }
+
+    /// Tool name for `tools/call` requests, from `params.name`.
+    ///
+    /// Re-parses `raw` on demand; frames are small and this keeps `Frame`
+    /// free of a retained `Value`.
+    pub fn tool_name(&self) -> Option<String> {
+        if self.method.as_deref() != Some("tools/call") {
+            return None;
+        }
+        let value: Value = serde_json::from_str(&self.raw).ok()?;
+        value
+            .get("params")
+            .and_then(|p| p.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_c2s(line: &str) -> Frame {
+        Frame::parse(Direction::ClientToServer, line).expect("frame expected")
+    }
+
+    #[test]
+    fn parses_request() {
+        let f = parse_c2s(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#);
+        assert_eq!(f.kind, FrameKind::Request);
+        assert_eq!(f.method.as_deref(), Some("tools/list"));
+        assert_eq!(f.rpc_id, Some(RpcId::Number(1)));
+        assert_eq!(f.direction.as_str(), "c2s");
+    }
+
+    #[test]
+    fn parses_notification_without_id() {
+        let f = parse_c2s(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+        assert_eq!(f.kind, FrameKind::Notification);
+        assert_eq!(f.rpc_id, None);
+    }
+
+    #[test]
+    fn parses_response_and_result_type() {
+        let f = Frame::parse(
+            Direction::ServerToClient,
+            r#"{"jsonrpc":"2.0","id":7,"result":{"resultType":"input_required","content":[]}}"#,
+        )
+        .expect("frame expected");
+        assert_eq!(f.kind, FrameKind::Response);
+        assert_eq!(f.result_type.as_deref(), Some("input_required"));
+    }
+
+    #[test]
+    fn parses_error_with_code() {
+        let f = Frame::parse(
+            Direction::ServerToClient,
+            r#"{"jsonrpc":"2.0","id":"abc","error":{"code":-32601,"message":"not found"}}"#,
+        )
+        .expect("frame expected");
+        assert_eq!(f.kind, FrameKind::Error);
+        assert_eq!(f.error_code, Some(-32601));
+        assert!(f.is_error());
+        assert_eq!(
+            f.rpc_id.as_ref().map(RpcId::as_text).as_deref(),
+            Some("\"abc\"")
+        );
+    }
+
+    #[test]
+    fn parses_tool_error_result() {
+        let f = parse_c2s(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hi"}}}"#,
+        );
+        assert_eq!(f.tool_name().as_deref(), Some("echo"));
+        assert!(!f.is_error());
+
+        let r = Frame::parse(
+            Direction::ServerToClient,
+            r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"boom"}],"isError":true}}"#,
+        )
+        .expect("frame expected");
+        assert!(r.is_error());
+        assert_eq!(r.kind, FrameKind::Response);
+    }
+
+    #[test]
+    fn invalid_json_is_recorded_not_rejected() {
+        let f = parse_c2s("not json at all");
+        assert_eq!(f.kind, FrameKind::Invalid);
+        assert_eq!(f.raw, "not json at all");
+        assert_eq!(f.payload_bytes, 15);
+    }
+
+    #[test]
+    fn empty_lines_are_skipped() {
+        assert!(Frame::parse(Direction::ClientToServer, "").is_none());
+        assert!(Frame::parse(Direction::ClientToServer, "   \r\n").is_none());
+    }
+
+    #[test]
+    fn object_without_method_or_id_is_invalid() {
+        let f = parse_c2s(r#"{"hello":"world"}"#);
+        assert_eq!(f.kind, FrameKind::Invalid);
+    }
+}

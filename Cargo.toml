@@ -1,0 +1,29 @@
+[package]
+name = "mcpflight"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Observability for MCP: capture, measure, and replay Model Context Protocol traffic between AI agents and their tools"
+license = "MIT OR Apache-2.0"
+authors = ["Vasistha Ved"]
+repository = "https://github.com/mcpflight/mcpflight"
+keywords = ["mcp", "observability", "llm", "agents", "tracing"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.29"
+ratatui = "0.30"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tiktoken-rs = "0.12"
+
+[[bin]]
+name = "mcpflight"
+path = "src/main.rs"
+
+[[bin]]
+name = "fake-server"
+path = "src/bin/fake_server.rs"

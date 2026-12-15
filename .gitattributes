@@ -1,0 +1,7 @@
+# Normalize line endings in the repo regardless of contributor OS
+* text=auto eol=lf
+
+# Keep Windows batch files CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf

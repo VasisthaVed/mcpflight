@@ -1,0 +1,425 @@
+//! mcpflight CLI entry point.
+//!
+//! stdout discipline: `wrap` and `replay` reserve stdout for protocol
+//! frames; every other command prints human output to stdout and
+//! diagnostics/errors to stderr.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+
+use mcpflight::config;
+use mcpflight::export::{default_out_name, export_jsonl, otlp_payload, post_otlp};
+use mcpflight::redact::RedactPolicy;
+use mcpflight::relay::{WrapOptions, wrap};
+use mcpflight::replay::serve_mock;
+use mcpflight::rules::audit_session;
+use mcpflight::stats::{format_stats_text, load_sessions, resolve_sessions};
+use mcpflight::store::Result;
+use mcpflight::verify::{VerifyOptions, verify_live};
+
+#[derive(Parser)]
+#[command(
+    name = "mcpflight",
+    version,
+    about = "Observability for MCP: capture, measure, and replay Model Context Protocol traffic",
+    long_about = "mcpflight sits per-server between an MCP client and an MCP server, \
+records every JSON-RPC frame unchanged, and lets you measure latency, errors, and \
+context tax (the tokens tool definitions burn before the first prompt)."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Capture traffic for one MCP server (per-server shim in host config).
+    Wrap {
+        /// Label for this server in stats/TUI (default: guessed from command).
+        #[arg(long)]
+        server_name: Option<String>,
+        /// Payload capture policy: off | redacted | full (default: redacted).
+        #[arg(long, default_value = "redacted")]
+        capture_content: String,
+        /// The MCP server command to wrap, after `--`.
+        #[arg(required = true, trailing_var_arg = true)]
+        command: Vec<String>,
+    },
+    /// Aggregate latency, errors, and context tax from recorded sessions.
+    Stats {
+        /// Restrict to one session (uid or unique prefix); default: all.
+        session: Option<String>,
+        /// Machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Live multi-session timeline in the terminal.
+    Tui {
+        /// Restrict to one session (uid or unique prefix); default: all.
+        session: Option<String>,
+    },
+    /// Safely replay a session from its recording (mock server; upstream never runs).
+    Replay {
+        /// Session to replay (uid or unique prefix).
+        session: String,
+    },
+    /// Re-fire a session at the live server and diff (requires --live; gated).
+    Verify {
+        /// Actually execute against the live server (re-runs tool calls!).
+        #[arg(long)]
+        live: bool,
+        /// Also re-fire tools not annotated read-only.
+        #[arg(long)]
+        allow_mutating: bool,
+        /// Session to verify.
+        session: String,
+        /// The live server command, after `--`.
+        #[arg(required = true, trailing_var_arg = true)]
+        command: Vec<String>,
+    },
+    /// Export a session as JSONL, OTel spans (JSON), or OTLP push.
+    Export {
+        /// Session to export (uid or unique prefix).
+        session: String,
+        /// Format: jsonl | otel | otlp.
+        #[arg(long, default_value = "jsonl")]
+        format: String,
+        /// Write to this file instead of stdout (otlp ignores this).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// OTLP collector endpoint for --format otlp.
+        #[arg(long, default_value = "http://127.0.0.1:4318")]
+        endpoint: String,
+    },
+    /// List recorded sessions.
+    Sessions {
+        /// Machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Audit sessions for anomalies (manifest drift, suspicious tools, loops…).
+    Audit {
+        /// Restrict to one session; default: all.
+        session: Option<String>,
+        /// Machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check config paths, permissions, and storage.
+    Doctor {
+        /// Machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn load_resolved(query: Option<&str>) -> Result<Vec<mcpflight::stats::LoadedSession>> {
+    let dir = config::ensure_sessions_dir()?;
+    let loaded = load_sessions(&dir);
+    if loaded.is_empty() {
+        return Err(format!(
+            "no sessions recorded yet (looked in {}) - run a server through `mcpflight wrap` first",
+            dir.display()
+        )
+        .into());
+    }
+    let resolved = resolve_sessions(&loaded, query)?;
+    Ok(resolved.into_iter().cloned().collect())
+}
+
+fn load_one(query: &str) -> Result<mcpflight::stats::LoadedSession> {
+    let mut v = load_resolved(Some(query))?;
+    if v.len() != 1 {
+        return Err(format!("session '{query}' is ambiguous").into());
+    }
+    Ok(v.remove(0))
+}
+
+fn write_out(out_path: &Option<PathBuf>, text: &str) -> Result<()> {
+    match out_path {
+        Some(p) => {
+            std::fs::write(p, text)?;
+            eprintln!("mcpflight: wrote {}", p.display());
+        }
+        None => {
+            print!("{text}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_wrap(
+    server_name: Option<String>,
+    capture_content: &str,
+    command: &[String],
+) -> Result<ExitCode> {
+    let Some(policy) = RedactPolicy::parse(capture_content) else {
+        eprintln!(
+            "mcpflight wrap: --capture-content must be off|redacted|full (got '{capture_content}')"
+        );
+        return Ok(ExitCode::from(2));
+    };
+    let code = wrap(
+        &WrapOptions {
+            server_name,
+            policy,
+        },
+        command,
+    )?;
+    Ok(ExitCode::from(code.clamp(0, 255) as u8))
+}
+
+fn cmd_stats(query: Option<&str>, json: bool) -> Result<ExitCode> {
+    let sessions = load_resolved(query)?;
+    let stats: Vec<_> = sessions.iter().map(|s| s.stats()).collect();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&stats)?);
+    } else {
+        let mut fleet_tax = 0usize;
+        for s in &stats {
+            print!("{}", format_stats_text(s));
+            if let Some(tax) = &s.context_tax {
+                fleet_tax += tax.total_est_tokens;
+            }
+        }
+        if stats.len() > 1 {
+            println!("fleet context tax: ~{fleet_tax} tokens [o200k_base (estimate)]");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_sessions(json: bool) -> Result<ExitCode> {
+    let dir = config::ensure_sessions_dir()?;
+    let loaded = load_sessions(&dir);
+    if json {
+        let rows: Vec<_> = loaded
+            .iter()
+            .map(|l| {
+                serde_json::json!({
+                    "uid": l.session.uid,
+                    "server_name": l.session.server_name,
+                    "started_at_us": l.session.started_at_us,
+                    "ended": l.session.ended_at_us.is_some(),
+                    "frames": l.frames.len(),
+                    "errors": l.frames.iter().filter(|f| f.is_error).count(),
+                    "path": l.path.display().to_string(),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else if loaded.is_empty() {
+        println!("no sessions recorded yet (looked in {})", dir.display());
+    } else {
+        for l in &loaded {
+            let started = mcpflight::store::format_ts_us(l.session.started_at_us);
+            let state = if l.session.ended_at_us.is_some() {
+                "done"
+            } else {
+                "running"
+            };
+            println!(
+                "{:<48} {:<20} {} frames={} errors={} [{}]",
+                l.session.uid,
+                l.session.server_name,
+                started,
+                l.frames.len(),
+                l.frames.iter().filter(|f| f.is_error).count(),
+                state
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_export(
+    query: &str,
+    format: &str,
+    out: &Option<PathBuf>,
+    endpoint: &str,
+) -> Result<ExitCode> {
+    let loaded = load_one(query)?;
+    match format {
+        "jsonl" => {
+            let text = export_jsonl(&loaded);
+            write_out(out, &text)?;
+        }
+        "otel" => {
+            let text = serde_json::to_string_pretty(&otlp_payload(&loaded))?;
+            let text = format!("{text}\n");
+            if out.is_none() {
+                eprintln!(
+                    "mcpflight export: {} spans (default name {})",
+                    loaded.frames.len(),
+                    default_out_name(&loaded, format)
+                );
+            }
+            write_out(out, &text)?;
+        }
+        "otlp" => {
+            let payload = otlp_payload(&loaded);
+            let n = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(0);
+            post_otlp(endpoint, &payload)?;
+            eprintln!("mcpflight export: posted {n} spans to {endpoint}");
+        }
+        other => {
+            eprintln!("mcpflight export: unknown format '{other}' (expected jsonl|otel|otlp)");
+            return Ok(ExitCode::from(2));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_verify(
+    live: bool,
+    allow_mutating: bool,
+    query: &str,
+    command: &[String],
+) -> Result<ExitCode> {
+    if !live {
+        eprintln!(
+            "mcpflight verify: refusing to run without --live (live verify re-executes recorded tool calls against the real server)"
+        );
+        return Ok(ExitCode::from(2));
+    }
+    let loaded = load_one(query)?;
+    eprintln!(
+        "mcpflight verify: LIVE mode - recorded calls will execute against: {}",
+        command.join(" ")
+    );
+    let report = verify_live(&loaded, command, &VerifyOptions { allow_mutating })?;
+    println!(
+        "checked={} matched={} differed={} skipped_mutating={} missing_response={}",
+        report.checked,
+        report.matched,
+        report.differed,
+        report.skipped_mutating,
+        report.missing_response
+    );
+    for d in &report.diffs {
+        println!("  DIFF {d}");
+    }
+    Ok(if report.differed > 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn cmd_audit(query: Option<&str>, json: bool) -> Result<ExitCode> {
+    let sessions = load_resolved(query)?;
+    let all_findings: Vec<Vec<mcpflight::rules::Finding>> =
+        sessions.iter().map(audit_session).collect();
+    if json {
+        let mut rows = Vec::new();
+        for (s, findings) in sessions.iter().zip(&all_findings) {
+            for f in findings {
+                rows.push(serde_json::json!({
+                    "session": s.session.uid,
+                    "rule": f.rule,
+                    "severity": f.severity,
+                    "message": f.message,
+                    "frame_seq": f.frame_seq,
+                }));
+            }
+        }
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else {
+        for (s, findings) in sessions.iter().zip(&all_findings) {
+            for f in findings {
+                println!(
+                    "[{}] {} {}: {}",
+                    f.severity.to_uppercase(),
+                    f.rule,
+                    s.session.uid,
+                    f.message
+                );
+            }
+        }
+    }
+    let has_error = all_findings
+        .iter()
+        .any(|fs| fs.iter().any(|f| f.severity == "error"));
+    Ok(if has_error {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn cmd_doctor(json: bool) -> Result<ExitCode> {
+    let home = config::home_dir();
+    let dir = config::ensure_sessions_dir()?;
+    let probe = dir.join(".doctor-probe");
+    std::fs::write(&probe, b"ok")?;
+    let writable = probe.exists();
+    let _ = std::fs::remove_file(&probe);
+    let count = load_sessions(&dir).len();
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "home": home.display().to_string(),
+                "sessions_dir": dir.display().to_string(),
+                "sessions_dir_writable": writable,
+                "recorded_sessions": count,
+            })
+        );
+    } else {
+        println!("mcpflight {}", env!("CARGO_PKG_VERSION"));
+        println!("home:           {}", home.display());
+        println!("sessions dir:   {} (writable: {writable})", dir.display());
+        println!("recorded:       {count} session(s)");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let result: Result<ExitCode> = (|| match &cli.command {
+        Commands::Wrap {
+            server_name,
+            capture_content,
+            command,
+        } => cmd_wrap(server_name.clone(), capture_content, command),
+        Commands::Stats { session, json } => cmd_stats(session.as_deref(), *json),
+        Commands::Tui { session } => {
+            let sessions = load_resolved(session.as_deref())?;
+            mcpflight::tui::run(sessions)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Replay { session } => {
+            let loaded = load_one(session)?;
+            serve_mock(&loaded)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Verify {
+            live,
+            allow_mutating,
+            session,
+            command,
+        } => cmd_verify(*live, *allow_mutating, session, command),
+        Commands::Export {
+            session,
+            format,
+            out,
+            endpoint,
+        } => cmd_export(session, format, out, endpoint),
+        Commands::Sessions { json } => cmd_sessions(*json),
+        Commands::Audit { session, json } => cmd_audit(session.as_deref(), *json),
+        Commands::Doctor { json } => cmd_doctor(*json),
+    })();
+    match result {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("mcpflight: error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}

@@ -1,0 +1,61 @@
+# FIX_STATUS.yaml - machine-readable status ledger
+# Statuses: PROPOSED | IMPLEMENTED | TESTED | VERIFIED
+# Rule: a status advances ONLY with evidence (command + exit code) recorded here
+# and in the commit body. See docs/engineering/CODING_TRAIL.md.
+# This file is the single source of truth for task state.
+# Second-pass review: round 1 FAIL (doc overclaims) -> fixes -> round 2 PASS (2026-12-14).
+# TESTED = reviewer re-ran the gates (fmt 0, clippy 0, 44 tests) and cleared blockers.
+# VERIFIED additionally requires the commit to land (pending user's git identity).
+
+meta:
+  project: mcpflight (D-013; folder codename mcp-lens until P0-1 rename)
+  updated: "2026-12-14"
+  plan: docs/plans/PLAN.md
+  statuses: [PROPOSED, IMPLEMENTED, TESTED, VERIFIED]
+
+items:
+  # ---- Phase 0: Foundation ----
+  P0-1: { phase: 0, title: "Reserve final name + org + domain", status: PROPOSED, evidence: null }
+  P0-2: { phase: 0, title: "Cargo scaffold (edition 2024, MSRV 1.89, dual license)", status: TESTED, evidence: "cargo build/test exit 0 on rustc 1.100.1 (gnu toolchain; local MSVC link.exe shadowed by coreutils)" }
+  P0-3: { phase: 0, title: "CI: fmt, clippy -D warnings, test, cargo-deny", status: TESTED, evidence: ".github/workflows/ci.yml written; local gates green 2026-12-14 (fmt 0, clippy 0, test 44 passed); Actions run pending repo creation" }
+  P0-4: { phase: 0, title: "Repo hygiene docs (CONTRIBUTING, PR template, CHANGELOG, SECURITY stub)", status: TESTED, evidence: "CONTRIBUTING.md, .github/pull_request_template.md, CHANGELOG.md, SECURITY.md present" }
+  P0-5: { phase: 0, title: "Frame parser unit tests", status: TESTED, evidence: "cargo test frame::tests: 8 passed (incl. invalid-JSON Invalid-frame regression, fixed 2026-12-14)" }
+  P0-6: { phase: 0, title: "Fake MCP server test fixture", status: TESTED, evidence: "smoke 2026-12-14: tools/list and tools/call echo responses verified from built binary" }
+
+  # ---- Phase 1: Capture core ----
+  P1-1: { phase: 1, title: "Transparent stdio relay (wrap)", status: TESTED, evidence: "e2e wrap test passes; manual smoke: byte-identical forwarding, dropped=0, session recorded (2026-12-14). Job Object tree-kill spike deferred (std kill fallback, see D-017)" }
+  P1-2: { phase: 1, title: "Recorder bounded channel + drop counter", status: TESTED, evidence: "sync_channel(4096) try_send + AtomicUsize drop counter surfaced on stderr at session end; e2e dropped=0" }
+  P1-3: { phase: 1, title: "SQLite store (WAL, batched writer)", status: TESTED, evidence: "per-session DB files (D-014); BEGIN IMMEDIATE batches in Recorder::process_batch; store roundtrip test passes" }
+  P1-4: { phase: 1, title: "Request/response pairing + latency", status: TESTED, evidence: "relay recorder test: latency 500us paired correctly; manual smoke p50/p95 reported" }
+  P1-5: { phase: 1, title: "Redaction pipeline (default: redacted)", status: TESTED, evidence: "6 redact unit tests pass (keys, sk-/ghp_/JWT/bearer shapes, off/full passthrough)" }
+  P1-6: { phase: 1, title: "sessions list + JSONL export", status: TESTED, evidence: "manual smoke: sessions lists fake session frames=7; export jsonl wrote 7 lines" }
+  P1-7: { phase: 1, title: "Session registry, --server-name, manifest snapshot capture", status: TESTED, evidence: "sessions dir registry + uid naming; manifest dedup by sha256 in recorder test; stats shows manifest hash" }
+
+  # ---- Phase 2: Stats + TUI ----
+  P2-1: { phase: 2, title: "Stats queries (p50/p95, error rate)", status: TESTED, evidence: "compute_stats tests pass; smoke stats: frames=7 tool_calls=1 p50/p95=6.5ms" }
+  P2-2: { phase: 2, title: "Token estimates (labeled)", status: TESTED, evidence: "tiktoken-rs o200k_base in stats::estimate_tokens; every number labeled o200k_base (estimate)" }
+  P2-3: { phase: 2, title: "TUI skeleton + line-format test", status: TESTED, evidence: "ratatui timeline implemented; format_frame_line unit test passes; interactive run not script-verified" }
+  P2-4: { phase: 2, title: "Merged timeline, filter, scrolling", status: TESTED, evidence: "static merged timeline from loaded stores (live tail + detail pane deferred 2026-12-14); / filter + j/k/g/G keys" }
+  P2-5: { phase: 2, title: "Demo GIF in README", status: PROPOSED, evidence: null }
+  P2-6: { phase: 2, title: "Context tax report (hero metric, D-016)", status: TESTED, evidence: "smoke: context tax ~41 tokens o200k_base for echo tool; per-tool breakdown in stats text+json" }
+
+  # ---- Phase 3: Replay ----
+  P3-1: { phase: 3, title: "Mock replay engine (recording is the server, D-015)", status: TESTED, evidence: "replay unit tests pass; smoke: replay tools/list answered id=42 with no upstream running; serve_mock spawns no process" }
+  P3-2: { phase: 3, title: "CI gates: --fail-on-error, --max-latency-ms", status: PROPOSED, evidence: null }
+  P3-3: { phase: 3, title: "Fixture export + replay under cargo test", status: TESTED, evidence: "JSONL export smoke (7 lines); e2e test wraps then mock-replays under cargo test (CI runs the suite)" }
+  P3-4: { phase: 3, title: "Live verify gated (--live, annotation filter, D-015)", status: TESTED, evidence: "smoke: verify --live checked=3 matched=3; without --live exit 2 refused; gating unit tests pass" }
+
+  # ---- Phase 4: OTel ----
+  P4-1: { phase: 4, title: "Span mapping to OTel MCP semconv", status: TESTED, evidence: "export spans test passes (semconv attrs incl. error.type); smoke otel export file written" }
+  P4-2: { phase: 4, title: "OTLP exporter (loopback HTTP push)", status: TESTED, evidence: "raw TcpStream OTLP/HTTP POST implemented (loopback http, https rejected, no feature flag); endpoint parsing tests pass; no live collector smoke yet" }
+
+  # ---- Phase 5: Baselines + rules ----
+  P5-1: { phase: 5, title: "Tool manifest hashing + drift report", status: TESTED, evidence: "sha256 manifest hash captured at record time (dedup test); manifest-drift rule test passes" }
+  P5-2: { phase: 5, title: "Twelve anomaly rules with fixtures", status: TESTED, evidence: "12 rule ids (plan ten + oversized-payload + error-storm); positive unit fixture per rule + clean-session negative; see docs/explanation/detector-eval.md" }
+  P5-3: { phase: 5, title: "Detector evaluation protocol + report", status: TESTED, evidence: "protocol only, no numbers claimed: docs/explanation/detector-eval.md (task-disjoint splits, precision@base-rate)" }
+
+  # ---- Phase 6: Launch ----
+  P6-1: { phase: 6, title: "Docs complete (Diataxis)", status: TESTED, evidence: "guides/getting-started.md + explanation/{detector-eval,threat-model}.md + reference in code docs; Diataxis folders populated" }
+  P6-2: { phase: 6, title: "cargo-dist release + v0.1.0 publish", status: PROPOSED, evidence: null }
+  P6-3: { phase: 6, title: "Launch kit (HN, r/mcp, awesome list, X)", status: TESTED, evidence: "checklist written docs/guides/launch.md; execution blocked on GitHub org + demo GIF (P2-5)" }
+  P6-4: { phase: 6, title: "Security policy + threat model", status: TESTED, evidence: "SECURITY.md + docs/explanation/threat-model.md (T1-T9 with mitigations)" }

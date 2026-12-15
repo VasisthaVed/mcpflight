@@ -1,0 +1,23 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# mcpflight local data (never commit captured traffic)
+.mcpflight/
+sessions/
+*.db
+*.db-wal
+*.db-shm
+*.cassette.jsonl
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
