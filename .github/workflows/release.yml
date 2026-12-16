@@ -78,7 +78,7 @@ jobs:
       - name: Smoke-execute the staged binary
         shell: bash
         run: |
-          bin=$(ls dist/mcpflight*)
+          if [ -f dist/mcpflight.exe ]; then bin=dist/mcpflight.exe; else bin=dist/mcpflight; fi
           out=$("$bin" --version)
           echo "$out"
           case "$out" in
