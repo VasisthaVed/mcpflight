@@ -8,6 +8,9 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `mcpflight prune --older-than <dur> --max-size <size> [--dry-run]` and a
+  total-size line in `sessions`: store retention that never deletes a session
+  whose capture is still running (D-032).
 - `mcpflight init`: wraps this host's stdio MCP servers in place (Claude Code,
   Claude Desktop, Cursor JSON configs), with a timestamped backup before every
   write and a `--dry-run` mode (D-031).

@@ -68,6 +68,7 @@ mcpflight tui      # timeline viewer, per server / per tool
 | `mcpflight verify --live <session>` | Opt-in live re-fire to detect stale recordings (gated) |
 | `mcpflight export <session>` | Portable JSONL traces |
 | `mcpflight sessions` | List recorded sessions |
+| `mcpflight prune [--older-than 30d] [--max-size 500MB] [--dry-run]` | Delete old session stores (active captures are never deleted) |
 | `mcpflight doctor` | Check config, transports, permissions |
 
 ## How it works

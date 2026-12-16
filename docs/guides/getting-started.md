@@ -60,7 +60,9 @@ only, and exported files can contain secrets.
 ## Read what happened
 
 ```sh
-mcpflight sessions            # what was recorded, when, how many errors
+mcpflight sessions            # what was recorded, when, how many errors (+ total disk)
+mcpflight prune --older-than 30d --dry-run   # what retention would delete
+mcpflight prune --older-than 30d --max-size 500MB   # delete old stores (active captures kept)
 mcpflight stats               # latency p50/p95, errors, and the context tax per server
 mcpflight stats --json        # machine-readable
 mcpflight tui                 # live timeline (q quits, / filters, Enter detail)

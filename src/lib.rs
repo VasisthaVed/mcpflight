@@ -11,6 +11,7 @@ pub mod init;
 pub mod redact;
 pub mod relay;
 pub mod replay;
+pub mod retention;
 pub mod rules;
 pub mod stats;
 pub mod store;

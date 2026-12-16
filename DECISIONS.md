@@ -467,6 +467,29 @@ Status: `PROPOSED | ACCEPTED | SUPERSEDED`
   copy of the original - documented in the module. Canonical analysis JSON sorts
   keys explicitly (`canonical_json`), independent of serde_json's map order.
 
+## D-032 - Retention deletes whole stores, never an active capture
+- **Status**: ACCEPTED
+- **Date**: 2026-12-16
+- **Context**: Session stores accumulate forever (council A5: a capture tool that
+  leaks disk gets uninstalled). Deleting rows inside a live SQLite file would fight
+  the writer; deleting a file a writer holds open is unsafe on Unix.
+- **Options**:
+  - Row-level retention inside each store (vacuum, tombstones): fights the single
+    writer and the per-session-file design (D-014).
+  - Whole-file retention by age/size, skipping any store with an unfinished
+    session (chosen).
+  - No retention, document `rm` (leaves no accounting and no safety).
+- **Decision**: `prune --older-than <dur>` and/or `--max-size <size>` delete whole
+  session files, oldest first, plus their `-wal`/`-shm` siblings. A store is only
+  a candidate when every session in it has ended; unreadable stores are treated
+  as active (never deleted). Sizes are 1024-based; durations accept `s|m|h|d`.
+  `--dry-run` prints the plan. `sessions` prints the total size.
+- **Consequences**: Reclamation is coarse (per session file) but safe under WAL
+  concurrent access and platform-independent. A crashed capture that never wrote
+  `ended_at` stays forever until the user deletes it manually - deliberate: the
+  tool never guesses that a store is abandoned.
+
+
 ## D-028 - cargo-deny CI is current-config and allow-lists transitive licenses
 - **Status**: ACCEPTED
 - **Date**: 2026-12-16

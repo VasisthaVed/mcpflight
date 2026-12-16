@@ -128,6 +128,18 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Delete old session stores (retention policy).
+    Prune {
+        /// Delete stores older than this (e.g. 30d, 12h).
+        #[arg(long)]
+        older_than: Option<String>,
+        /// Delete oldest stores until the sessions dir is under this size (e.g. 500MB).
+        #[arg(long)]
+        max_size: Option<String>,
+        /// Show what would be deleted without deleting.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Audit sessions for anomalies (manifest drift, suspicious tools, loops…).
     Audit {
         /// Restrict to one session; default: all.
@@ -258,6 +270,7 @@ fn cmd_sessions(json: bool) -> Result<ExitCode> {
                     "frames": l.frames.len(),
                     "errors": l.frames.iter().filter(|f| f.is_error).count(),
                     "dropped_records": l.session.dropped_records,
+                    "size_bytes": mcpflight::retention::store_size(&l.path),
                     "path": l.path.display().to_string(),
                 })
             })
@@ -284,7 +297,76 @@ fn cmd_sessions(json: bool) -> Result<ExitCode> {
                 state
             );
         }
+        // Same file may appear once per session; count each store once.
+        let mut paths: Vec<&Path> = loaded.iter().map(|l| l.path.as_path()).collect();
+        paths.sort();
+        paths.dedup();
+        let total: u64 = paths
+            .iter()
+            .map(|p| mcpflight::retention::store_size(p))
+            .sum();
+        println!(
+            "\ntotal: {} across {} store file(s) - `mcpflight prune --older-than 30d` to reclaim",
+            mcpflight::retention::human_bytes(total),
+            paths.len()
+        );
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `mcpflight prune`: delete old session stores under explicit policies.
+fn cmd_prune(older_than: Option<&str>, max_size: Option<&str>, dry_run: bool) -> Result<ExitCode> {
+    use mcpflight::retention;
+    if older_than.is_none() && max_size.is_none() {
+        return Err(
+            "nothing to do: pass --older-than <e.g. 30d> and/or --max-size <e.g. 500MB>".into(),
+        );
+    }
+    let age = older_than.map(retention::parse_duration).transpose()?;
+    let cap = max_size.map(retention::parse_size).transpose()?;
+    let files = retention::scan(&config::sessions_dir());
+    let before: u64 = files.iter().map(|f| f.size_bytes).sum();
+    let doomed = retention::plan_prune(&files, mcpflight::store::now_us(), age, cap);
+    let mut freed = 0u64;
+    for &i in &doomed {
+        let f = &files[i];
+        if dry_run {
+            println!(
+                "would delete  {:<40} {:>10}  {}",
+                f.uid,
+                retention::human_bytes(f.size_bytes),
+                f.path.display()
+            );
+        } else {
+            match retention::delete_store(&f.path) {
+                Ok(bytes) => {
+                    freed += bytes;
+                    println!(
+                        "deleted       {:<40} {:>10}",
+                        f.uid,
+                        retention::human_bytes(bytes)
+                    );
+                }
+                Err(e) => eprintln!("could not delete {}: {e}", f.path.display()),
+            }
+        }
+    }
+    let active = files.iter().filter(|f| f.active).count();
+    println!(
+        "{} store file(s), {} total, {} active capture(s) kept - {}",
+        files.len(),
+        retention::human_bytes(before),
+        active,
+        if dry_run {
+            format!("dry run: {} store(s) would be deleted", doomed.len())
+        } else {
+            format!(
+                "{} store(s) deleted, {} freed",
+                doomed.len(),
+                retention::human_bytes(freed)
+            )
+        }
+    );
     Ok(ExitCode::SUCCESS)
 }
 
@@ -551,6 +633,11 @@ fn main() -> ExitCode {
             endpoint,
         } => cmd_export(session, format, out, endpoint),
         Commands::Sessions { json } => cmd_sessions(*json),
+        Commands::Prune {
+            older_than,
+            max_size,
+            dry_run,
+        } => cmd_prune(older_than.as_deref(), max_size.as_deref(), *dry_run),
         Commands::Audit { session, json } => cmd_audit(session.as_deref(), *json),
         Commands::Doctor { json } => cmd_doctor(*json),
     })();
