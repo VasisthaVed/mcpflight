@@ -2,7 +2,7 @@
 
 # mcpflight
 
-**See what your agent's tools actually did — with the token bill attached.**
+**See what your agent's tools actually did - with the token bill attached.**
 
 Observability for the Model Context Protocol: capture every JSON-RPC frame between
 an MCP client and its servers, measure latency, errors, and **context tax**, then
@@ -15,45 +15,40 @@ replay sessions safely in CI. Local-first, redacted by default, zero telemetry.
 
 </div>
 
-> **The context tax:** 13 MCP servers can put ~40k tokens of tool definitions into your
-> model's context before you type a word. mcpflight measures that number from your real
-> traffic — per server, per tool — so you can see what your setup actually costs.
+## 60 seconds to your first number
 
-> **Status:** P0–P5 implemented in-tree (pre-release). Build from source below;
-> GitHub/crates.io release pending account setup (Phase 6).
+```sh
+cargo install mcpflight        # or: cargo binstall mcpflight / prebuilt archives on GitHub Releases
+mcpflight init                 # wraps your stdio MCP servers in place (backs up each config)
+# ... use your agent as usual ...
+mcpflight stats                # latency p50/p95, errors, and the context tax per server
+mcpflight tui                  # live timeline: follow-tail, detail pane, filters
+```
+
+`init` edits Claude Code, Claude Desktop and Cursor JSON configs, wrapping every
+stdio server entry as `mcpflight wrap --server-name <name> -- <original command>`.
+Prefer to do it by hand? Put the shim in front of a server yourself:
+
+```json
+{ "mcpServers": { "filesystem": { "command": "mcpflight",
+  "args": ["wrap", "--server-name", "filesystem", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem"] } } }
+```
+
+> **Transport scope:** v0 captures **stdio** servers only - that is what `wrap`
+> shims today. Streamable HTTP capture is the v0.2 flagship (`P1-9` in the ledger).
 
 ## Why
 
 MCP is how agents reach tools (~47k servers in the official registry, ~500M SDK downloads
 a month), but the wire is a black box:
 
-- Was the tool called at all? With what arguments? Did it time out, or return `isError`?
+- Was the tool called at all? With what arguments? Did it time out, or return `isError`
+  inside a perfectly successful JSON-RPC response?
 - What did this server cost in tokens before the first prompt?
 - Did a tool's description silently change since you approved it ("rug pull")?
 
 mcpflight brings packet-capture-grade visibility to that layer, in a single Rust binary
 with a terminal-native UI. It never sends your prompts or tool results anywhere.
-
-## Quickstart (from source)
-
-```sh
-git clone https://github.com/VasisthaVed/mcpflight
-cd mcpflight
-cargo install --path .
-
-# Put the shim in front of a server in your host's MCP config, e.g. Claude Code:
-#   "filesystem": {
-#     "command": "mcpflight",
-#     "args": ["wrap", "--server-name", "filesystem", "--",
-#              "npx", "-y", "@modelcontextprotocol/server-filesystem"]
-#   }
-
-mcpflight stats    # latency, error rates, context tax across all captured sessions
-mcpflight tui      # timeline viewer, per server / per tool
-```
-
-> End-to-end today: `cargo test --features dev-fixture` wraps the bundled `fake-server` fixture and
-> exercises capture → stats (context tax) → mock replay.
 
 ## Commands
 
@@ -62,13 +57,13 @@ mcpflight tui      # timeline viewer, per server / per tool
 | `mcpflight wrap [--server-name N] -- <server command>` | Transparent per-server capture shim |
 | `mcpflight init [--config <path>] [--dry-run]` | Wrap this host's stdio MCP servers in place (backs up configs) |
 | `mcpflight stats [session]` | p50/p95 latency, error rate, context tax |
-| `mcpflight tui [session]` | Multi-session timeline in the terminal |
+| `mcpflight tui [session]` | Live multi-session timeline in the terminal |
 | `mcpflight audit [session]` | Anomaly tripwires: manifest drift, suspicious tools, loops… |
-| `mcpflight replay <session>` | **Safe mock replay** — the recording stands in for the server; upstream never runs |
+| `mcpflight replay <session>` | **Safe mock replay** - the recording stands in for the server; upstream never runs |
 | `mcpflight verify --live <session>` | Opt-in live re-fire to detect stale recordings (gated) |
 | `mcpflight export <session>` | Portable JSONL traces |
-| `mcpflight sessions` | List recorded sessions |
-| `mcpflight prune [--older-than 30d] [--max-size 500MB] [--dry-run]` | Delete old session stores (active captures are never deleted) |
+| `mcpflight sessions` | List recorded sessions (with total disk usage) |
+| `mcpflight prune [--older-than 30d] [--max-size 500MB]` | Delete old session stores; active captures are never deleted |
 | `mcpflight doctor` | Check config, transports, permissions |
 
 ## How it works
@@ -92,11 +87,35 @@ flowchart LR
 
 ## Context tax, honestly
 
+> 13 MCP servers can put ~40k tokens of tool definitions into your model's context
+> before you type a word.
+
+The context tax is the estimated tokens of every tool definition a session actually
+sent, per server and per tool, measured from captured `tools/list` payloads - zero extra
+spawning. The headline is the whole manifest; per-tool values are anchored marginals
+(`count([tool]) - count([])`) that may be negative and do not sum to the headline.
+
 Token numbers are *estimates* (canonical tool JSON counted with `o200k_base`, estimator
-labeled on every figure) and a **lower bound**: payloads are redacted before storage, so a
-manifest can be smaller than what the server sent. They are a reproducible index for
+labeled on every figure) and a **lower bound**: payloads are redacted before storage, so
+a manifest can be smaller than what the server sent. They are a reproducible index for
 comparing servers and catching regressions - not a billing-exact claim. Methodology:
 `docs/research/06-fix-study.md`.
+
+## Security
+
+- **Local-first by design:** no telemetry, no network calls except an explicit
+  `export --format otlp` to a loopback collector.
+- **Redaction before disk** (credential-shaped keys and token shapes); `--capture-content full`
+  is an explicit opt-in and exported files can then contain secrets.
+- **Keyed manifest identity:** manifest hashes are HMACs under a per-install key
+  (`~/.mcpflight/key`), so drift detection sees changes even in redacted fields without
+  storing attackable hashes.
+- **Replay never re-executes side effects:** mock replay is the default; live verify is a
+  separate, gated command. Tool annotations are untrusted hints, never authorization.
+
+MCP tooling is an active attack surface (tool poisoning, rug pulls, unauthenticated
+servers - see OWASP's MCP Top 10, which lists the lack of audit and telemetry as MCP08).
+mcpflight is the audit layer you own. Threat model: `docs/explanation/threat-model.md`.
 
 ## Roadmap
 
@@ -104,26 +123,27 @@ comparing servers and catching regressions - not a billing-exact claim. Methodol
 |---|---|
 | P0 Foundation | ✅ scaffold, CI, frame parser, fake server |
 | P1 Capture core | ✅ per-server relay, session registry, per-session SQLite recorder, pairing/latency, redaction, JSONL export |
-| P2 Stats + TUI | ✅ latency/errors, **context tax report**, terminal timeline |
+| P2 Stats + TUI | ✅ latency/errors, **context tax report**, live terminal timeline |
 | P3 Replay + verify | ✅ safe mock replay + CI gates, gated live verify |
 | P4 OTel export | ✅ MCP semconv spans, JSON + OTLP/HTTP push (loopback) |
 | P5 Baselines + rules | ✅ manifest hash/drift, 12 anomaly tripwires, evaluation protocol doc |
-| P6 Launch | 🚧 release workflow + docs ready; publish pending accounts |
+| P6 Launch | 🚧 release workflow + docs ready; v0.1.0 publish |
 
 Detail: [`docs/plans/PLAN.md`](docs/plans/PLAN.md) ·
-Execution plan: [`docs/plans/PLAN.md`](docs/plans/PLAN.md)
+Execution plan: [`docs/plans/PLAN.md`](docs/plans/PLAN.md) ·
+Council review: [`docs/plans/COUNCIL_PLAN.md`](docs/plans/COUNCIL_PLAN.md)
 
 ## Development
 
 ```sh
-cargo test --features dev-fixture             # tests
-cargo fmt --check                            # formatting
-cargo clippy --all-targets --features dev-fixture -- -D warnings    # lint (CI denies warnings)
-cargo run --bin fake-server                  # MCP fixture server on stdio
-echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | cargo run --bin fake-server
+cargo test --features dev-fixture            # tests
+cargo fmt --check                           # formatting
+cargo clippy --all-targets --features dev-fixture -- -D warnings   # lint (CI denies warnings)
+cargo run --bin fake-server --features dev-fixture                 # MCP fixture server on stdio
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | cargo run --bin fake-server --features dev-fixture
 ```
 
-Rust ≥ 1.89 (edition 2024). Contributions welcome — start with
+Rust ≥ 1.89 (edition 2024). Contributions welcome - start with
 [`CONTRIBUTING.md`](CONTRIBUTING.md); the process (evidence-based, one logical change per
 commit) lives in [`docs/engineering/CODING_TRAIL.md`](docs/engineering/CODING_TRAIL.md).
 
@@ -140,7 +160,7 @@ commit) lives in [`docs/engineering/CODING_TRAIL.md`](docs/engineering/CODING_TR
 
 ## License
 
-Dual-licensed under MIT **or** Apache-2.0 — [`LICENSE-MIT`](LICENSE-MIT) /
+Dual-licensed under MIT **or** Apache-2.0 - [`LICENSE-MIT`](LICENSE-MIT) /
 [`LICENSE-APACHE`](LICENSE-APACHE). Use whichever suits you.
 
 ---
