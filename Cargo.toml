@@ -20,6 +20,8 @@ bin-dir = "{ bin }{ binary-ext }"
 [dependencies]
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
+clap_mangen = "0.2"
 crossterm = "0.29"
 ctrlc = "3"
 getrandom = "0.3"

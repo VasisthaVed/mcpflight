@@ -64,13 +64,20 @@ jobs:
       - name: Stage archive
         shell: bash
         run: |
-          mkdir -p dist
+          mkdir -p dist/completions
           if [ -f "target/${{ matrix.target }}/release/mcpflight.exe" ]; then
             cp "target/${{ matrix.target }}/release/mcpflight.exe" dist/
+            bin=dist/mcpflight.exe
           else
             cp "target/${{ matrix.target }}/release/mcpflight" dist/
+            bin=dist/mcpflight
           fi
           cp LICENSE-APACHE LICENSE-MIT dist/
+          "$bin" completions bash > dist/completions/mcpflight.bash
+          "$bin" completions zsh > dist/completions/_mcpflight
+          "$bin" completions fish > dist/completions/mcpflight.fish
+          "$bin" completions powershell > dist/completions/_mcpflight.ps1
+          "$bin" man > dist/mcpflight.1
           cd dist
           archive="mcpflight-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz"
           tar -czf "$archive" *

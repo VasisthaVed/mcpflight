@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 
 use mcpflight::config;
 use mcpflight::export::{default_out_name, export_jsonl, otlp_payload, post_otlp};
@@ -157,6 +157,13 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Print a shell completion script to stdout.
+    Completions {
+        /// Target shell.
+        shell: clap_complete::Shell,
+    },
+    /// Print the man page (roff) to stdout.
+    Man,
 }
 
 fn load_resolved(query: Option<&str>) -> Result<Vec<mcpflight::stats::LoadedSession>> {
@@ -680,6 +687,20 @@ fn main() -> ExitCode {
         } => cmd_prune(older_than.as_deref(), max_size.as_deref(), *dry_run),
         Commands::Audit { session, json } => cmd_audit(session.as_deref(), *json),
         Commands::Doctor { json } => cmd_doctor(*json),
+        Commands::Completions { shell } => {
+            clap_complete::generate(
+                *shell,
+                &mut Cli::command(),
+                "mcpflight",
+                &mut std::io::stdout(),
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Man => {
+            let man = clap_mangen::Man::new(Cli::command());
+            man.render(&mut std::io::stdout())?;
+            Ok(ExitCode::SUCCESS)
+        }
     })();
     match result {
         Ok(code) => code,
@@ -710,5 +731,28 @@ mod tests {
         assert!(!probe_writable(&file));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn completions_and_manpage_render_the_cli() {
+        let mut bash = Vec::new();
+        clap_complete::generate(
+            clap_complete::Shell::Bash,
+            &mut Cli::command(),
+            "mcpflight",
+            &mut bash,
+        );
+        let bash = String::from_utf8(bash).unwrap();
+        assert!(bash.contains("mcpflight"), "bash completions name the bin");
+        assert!(bash.contains("wrap"), "subcommands complete");
+
+        let mut man = Vec::new();
+        clap_mangen::Man::new(Cli::command())
+            .render(&mut man)
+            .unwrap();
+        let man = String::from_utf8(man).unwrap();
+        assert!(man.contains(".TH"), "man page has a header");
+        assert!(man.contains("mcpflight"));
+        assert!(man.contains("drift"), "man documents the verify modes");
     }
 }

@@ -6,6 +6,12 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `mcpflight completions <shell>` and `mcpflight man`: shell completion scripts
+  and a man page from the clap definition; release archives now stage both
+  (P0-10).
+
 ## [0.1.1] - 2026-12-16
 
 ### Added
