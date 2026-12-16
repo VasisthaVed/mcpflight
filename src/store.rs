@@ -353,25 +353,26 @@ impl Store {
                     payload_bytes, raw
              FROM frames WHERE session_id = ?1 ORDER BY seq",
         )?;
-        let rows = stmt.query_map(params![session_id], |row| {
-            Ok(FrameRow {
-                rowid: row.get(0)?,
-                session_id: row.get(1)?,
-                seq: row.get(2)?,
-                ts_us: row.get(3)?,
-                direction: row.get(4)?,
-                kind: row.get(5)?,
-                method: row.get(6)?,
-                rpc_id: row.get(7)?,
-                request_id: row.get(8)?,
-                latency_us: row.get(9)?,
-                result_type: row.get(10)?,
-                is_error: row.get::<_, i64>(11)? != 0,
-                error_code: row.get(12)?,
-                payload_bytes: row.get(13)?,
-                raw: row.get(14)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![session_id], row_to_frame)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Load frames committed after `after_rowid` (live tail), in insert order.
+    ///
+    /// Row ids are monotonic within one store file, which is all a tail of a
+    /// single session needs (one session per file, D-014).
+    pub fn load_frames_after(&self, session_id: i64, after_rowid: i64) -> Result<Vec<FrameRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, session_id, seq, ts_us, direction, kind, method, rpc_id,
+                    request_id, latency_us, result_type, is_error, error_code,
+                    payload_bytes, raw
+             FROM frames WHERE session_id = ?1 AND id > ?2 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![session_id, after_rowid], row_to_frame)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -463,6 +464,28 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         server_info: row.get(8)?,
         command: row.get(9)?,
         dropped_records: row.get(10)?,
+    })
+}
+
+/// One `frames` row from a query selecting the canonical column order used by
+/// `load_frames` / `load_frames_after`.
+fn row_to_frame(row: &rusqlite::Row<'_>) -> rusqlite::Result<FrameRow> {
+    Ok(FrameRow {
+        rowid: row.get(0)?,
+        session_id: row.get(1)?,
+        seq: row.get(2)?,
+        ts_us: row.get(3)?,
+        direction: row.get(4)?,
+        kind: row.get(5)?,
+        method: row.get(6)?,
+        rpc_id: row.get(7)?,
+        request_id: row.get(8)?,
+        latency_us: row.get(9)?,
+        result_type: row.get(10)?,
+        is_error: row.get::<_, i64>(11)? != 0,
+        error_code: row.get(12)?,
+        payload_bytes: row.get(13)?,
+        raw: row.get(14)?,
     })
 }
 
@@ -597,6 +620,20 @@ mod tests {
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].method.as_deref(), Some("tools/list"));
         assert_eq!(store.count_frames(sid).unwrap(), 1);
+
+        // Live tail: only frames committed after the cursor come back.
+        let frame2 = Frame::parse(
+            Direction::ServerToClient,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#,
+        )
+        .unwrap();
+        let rid2 = store
+            .insert_frame(sid, 1, 1200, &frame2, &frame2.raw)
+            .unwrap();
+        let tail = store.load_frames_after(sid, rid).unwrap();
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].rowid, rid2);
+        assert!(store.load_frames_after(sid, rid2).unwrap().is_empty());
 
         drop(store);
         let _ = std::fs::remove_file(&path);
