@@ -28,8 +28,14 @@ jobs:
       - run: cargo fmt --check
 
   clippy:
-    name: Clippy (deny warnings)
-    runs-on: ubuntu-latest
+    name: Clippy (${{ matrix.os }}, deny warnings)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux lints the cfg(unix) branches; Windows lints cfg(windows).
+        # macOS shares cfg(unix) with Linux, so two OSes cover every branch.
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -37,6 +43,26 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets --features dev-fixture --locked -- -D warnings
+
+  msrv:
+    name: MSRV (declared)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Read declared MSRV from Cargo.toml
+        id: msrv
+        shell: bash
+        run: |
+          v=$(grep -oP '^rust-version = "\K[^"]+' Cargo.toml)
+          test -n "$v"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Declared MSRV: $v"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --all-targets --features dev-fixture --locked
+      - run: cargo test --lib --features dev-fixture --locked
 
   test:
     name: Test (${{ matrix.os }})
@@ -93,4 +119,4 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
-          command-arguments: licenses advisories bans
+          command-arguments: licenses advisories bans sources

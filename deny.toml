@@ -5,8 +5,8 @@
 # dependency under any other license must fail CI until it is reviewed.
 [advisories]
 # A yanked dependency is not automatically a vulnerability, but never ship one
-# silently.
-yanked = "warn"
+# silently: CI fails until the lockfile moves off it (P0-8).
+yanked = "deny"
 # Unmaintained/unsound crates are errors when *we* depend on them directly;
 # for the transitive tail they are reported as warnings.
 unmaintained = "workspace"
