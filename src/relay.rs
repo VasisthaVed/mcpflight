@@ -139,16 +139,33 @@ impl Recorder {
     }
 
     /// Process one batch of recorded items in a single transaction.
+    ///
+    /// Atomicity (F-16): on any error the SQL rolls back AND the in-memory
+    /// recorder state (seq, pending-pairing maps, last manifest hash) is
+    /// restored to its pre-batch snapshot - otherwise pairing could point at
+    /// rolled-back rowids and poison later batches. The maps are cloned per
+    /// batch; their size is bounded by unanswered requests, and batches only
+    /// form when traffic flows.
     pub fn process_batch(&mut self, items: &[RecItem]) -> Result<()> {
         if items.is_empty() {
             return Ok(());
         }
+        let snapshot = (
+            self.seq,
+            self.pending_from_client.clone(),
+            self.pending_from_server.clone(),
+            self.last_manifest_hash.clone(),
+        );
         // Manual BEGIN IMMEDIATE (not rusqlite::Transaction): the recorder
         // state must stay mutable while the connection is in use.
         self.store.conn().execute_batch("BEGIN IMMEDIATE")?;
         for item in items {
             if let Err(e) = self.process_one(item) {
                 let _ = self.store.conn().execute_batch("ROLLBACK");
+                self.seq = snapshot.0;
+                self.pending_from_client = snapshot.1;
+                self.pending_from_server = snapshot.2;
+                self.last_manifest_hash = snapshot.3;
                 return Err(e);
             }
         }
@@ -344,7 +361,7 @@ fn writer_loop(
 ) -> WriterExit {
     loop {
         if shutdown.load(Ordering::SeqCst) {
-            drain_remaining(&rx, &mut recorder);
+            drain_remaining(&rx, &mut recorder, &dropped);
             finish(&mut recorder, &dropped);
             return WriterExit::Interrupted;
         }
@@ -357,7 +374,7 @@ fn writer_loop(
                         Err(_) => break,
                     }
                 }
-                commit_batch(&mut recorder, &batch);
+                commit_batch(&mut recorder, &batch, &dropped);
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
@@ -371,24 +388,26 @@ fn writer_loop(
 /// Commit everything currently queued (interrupt path). New items can still
 /// arrive from pumps that have not observed the flag; they are past the point
 /// where the session is closed and are simply not recorded.
-fn drain_remaining(rx: &Receiver<RecItem>, recorder: &mut Recorder) {
+fn drain_remaining(rx: &Receiver<RecItem>, recorder: &mut Recorder, dropped: &AtomicUsize) {
     let mut batch = Vec::with_capacity(BATCH_MAX);
     while let Ok(item) = rx.try_recv() {
         batch.push(item);
         if batch.len() == BATCH_MAX {
-            commit_batch(recorder, &batch);
+            commit_batch(recorder, &batch, dropped);
             batch.clear();
         }
     }
     if !batch.is_empty() {
-        commit_batch(recorder, &batch);
+        commit_batch(recorder, &batch, dropped);
     }
 }
 
-fn commit_batch(recorder: &mut Recorder, batch: &[RecItem]) {
+fn commit_batch(recorder: &mut Recorder, batch: &[RecItem], dropped: &AtomicUsize) {
     if let Err(e) = recorder.process_batch(batch) {
-        // Never silent (threat-model T7): a failed batch is logged to
-        // stderr; the forwarded stream is unaffected either way.
+        // Never silent (threat-model T7): a failed batch is logged to stderr
+        // AND counted in the persisted dropped counter (F-16); the forwarded
+        // stream is unaffected either way.
+        dropped.fetch_add(batch.len(), Ordering::Relaxed);
         eprintln!(
             "mcpflight recorder: batch of {} frames failed: {e}",
             batch.len()
@@ -719,6 +738,73 @@ mod tests {
         let manifests = store.load_manifests(sid).unwrap();
         assert_eq!(manifests.len(), 1, "identical manifest must be stored once");
         assert!(manifests[0].est_tokens > 0);
+    }
+
+    #[test]
+    fn failed_batch_restores_recorder_state_and_counts_drops() {
+        // F-16 regression: a batch that fails mid-transaction must roll back
+        // BOTH the SQL and the in-memory recorder state (seq, pairing maps),
+        // and its frames must land in the dropped counter.
+        let dir = std::env::temp_dir().join(format!(
+            "mcpflight-relay-test-{}-rollback",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rec.db");
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).unwrap();
+        let sid = store
+            .create_session("t-rollback", "t", "fake", "stdio", 0)
+            .unwrap();
+        let mut rec = Recorder::new(store, sid, RedactPolicy::Redacted);
+
+        let req = |ts_us| RecItem {
+            ts_us,
+            direction: Direction::ClientToServer,
+            line: br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.to_vec(),
+        };
+        let resp = |ts_us| RecItem {
+            ts_us,
+            direction: Direction::ServerToClient,
+            line: br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#.to_vec(),
+        };
+
+        // Break inserts, then commit a batch into the broken store.
+        rec.store
+            .conn()
+            .execute_batch("ALTER TABLE frames RENAME TO frames_gone")
+            .unwrap();
+        let dropped = AtomicUsize::new(0);
+        commit_batch(&mut rec, &[req(1000), resp(1500)], &dropped);
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            2,
+            "failed batch frames must be counted as dropped"
+        );
+
+        // Repair and retry the same batch: pairing and seq must be intact.
+        rec.store
+            .conn()
+            .execute_batch("ALTER TABLE frames_gone RENAME TO frames")
+            .unwrap();
+        commit_batch(&mut rec, &[req(1000), resp(1500)], &dropped);
+        assert_eq!(dropped.load(Ordering::Relaxed), 2, "no additional drops");
+        drop(rec);
+
+        let store = Store::open_existing(&path).unwrap();
+        let frames = store.load_frames(sid).unwrap();
+        assert_eq!(frames.len(), 2, "retry must store both frames exactly once");
+        assert_eq!(
+            frames[0].seq, 0,
+            "seq must not have advanced on the failed batch"
+        );
+        assert_eq!(frames[1].seq, 1);
+        assert_eq!(
+            frames[1].request_id,
+            Some(frames[0].rowid),
+            "response must pair to the retried request row"
+        );
+        assert_eq!(frames[1].latency_us, Some(500));
     }
 
     #[test]
