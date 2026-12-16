@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,7 @@ use serde_json::Value;
 use crate::redact::{RedactPolicy, redact_line};
 use crate::stats::{LoadedSession, frame_tool_name};
 use crate::store::{FrameRow, Result};
+use crate::tree::ProcessTree;
 
 /// Options for live verification.
 pub struct VerifyOptions {
@@ -136,21 +137,29 @@ fn response_id_matches(v: &Value, sent_id: i64) -> bool {
     *id == serde_json::json!(sent_id) || *id == serde_json::json!(sent_id.to_string())
 }
 
-/// Wait for `child` up to `timeout`, then kill and reap it.
+/// Forward newline-delimited lines from `reader` to `tx` until EOF.
 ///
-/// A server that ignores stdin EOF would make a plain `wait()` hang forever;
-/// this bounds shutdown to `timeout` (plus the kill/reap itself).
-fn wait_or_kill(child: &mut Child, timeout: Duration) -> std::io::Result<ExitStatus> {
-    let deadline = Instant::now() + timeout;
+/// Byte-based like the relay pump (F-18): `BufRead::lines` returns
+/// `InvalidData` on the first non-UTF-8 line and would disconnect the whole
+/// verification. Here invalid bytes degrade to U+FFFD for that line only and
+/// the stream continues; JSON parsing downstream rejects the lossy line.
+fn pump_lines<R: std::io::Read>(reader: R, tx: mpsc::Sender<String>) {
+    let mut reader = BufReader::new(reader);
+    let mut buf: Vec<u8> = Vec::new();
     loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break, // EOF
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf)
+                    .trim_end_matches(['\r', '\n'])
+                    .to_string();
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            return child.wait();
-        }
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -193,25 +202,20 @@ pub fn verify_live(
     let read_only = read_only_map(loaded);
     let mut report = VerifyReport::default();
 
-    let mut child = Command::new(&command[0])
-        .args(&command[1..])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()?;
+    // Spawn under a process tree (F-18): a verified server that spawns
+    // helpers must not leave them running when verification ends.
+    let (mut child, tree) = ProcessTree::spawn(
+        Command::new(&command[0])
+            .args(&command[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit()),
+    )?;
     let mut child_stdin = child.stdin.take().expect("stdin piped");
     let child_stdout = child.stdout.take().expect("stdout piped");
 
     let (tx, rx) = mpsc::channel::<String>();
-    std::thread::spawn(move || {
-        let reader = BufReader::new(child_stdout);
-        for line in reader.lines() {
-            let Ok(line) = line else { break };
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
+    std::thread::spawn(move || pump_lines(child_stdout, tx));
 
     let mut next_id: i64 = 1;
     for row in &loaded.frames {
@@ -248,15 +252,22 @@ pub fn verify_live(
             continue;
         };
 
-        // Send with a fresh id.
+        // Send with a fresh id. A failed write means the server is gone:
+        // verification did not happen, which is an error verdict - never a
+        // clean Ok(report) that could exit 0 with nothing checked (F-18).
         let sent_id = next_id;
         next_id += 1;
         let mut outgoing: Value = serde_json::from_str(&row.raw).unwrap_or(Value::Null);
         outgoing["id"] = serde_json::json!(sent_id);
-        if writeln!(child_stdin, "{outgoing}").is_err() {
-            break;
+        if writeln!(child_stdin, "{outgoing}").is_err() || child_stdin.flush().is_err() {
+            drop(child_stdin);
+            let _ = tree.terminate(&mut child);
+            return Err(format!(
+                "verify: server stopped accepting requests after {} checked request(s) (seq {})",
+                report.checked, row.seq
+            )
+            .into());
         }
-        let _ = child_stdin.flush();
 
         // Await the matching response (skip unrelated notifications).
         let mut actual_raw: Option<String> = None;
@@ -310,7 +321,20 @@ pub fn verify_live(
     }
 
     drop(child_stdin);
-    let _ = wait_or_kill(&mut child, Duration::from_secs(5));
+    // Graceful phase: give the server up to 5 s to exit on stdin EOF, then
+    // terminate the whole tree unconditionally - helpers that outlive a
+    // cleanly-exited server are reaped too (F-17/F-18).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => break,
+        }
+    }
+    let _ = tree.terminate(&mut child);
     Ok(report)
 }
 
@@ -421,29 +445,124 @@ mod tests {
     }
 
     #[test]
-    fn wait_or_kill_returns_within_timeout_for_long_running_child() {
-        #[cfg(windows)]
-        let mut child = Command::new("cmd")
-            .args(["/c", "ping", "-n", "30", "127.0.0.1"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn sleeper");
-        #[cfg(not(windows))]
-        let mut child = Command::new("sleep")
-            .arg("30")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn sleeper");
-
-        let start = std::time::Instant::now();
-        let status = wait_or_kill(&mut child, Duration::from_millis(300)).expect("wait_or_kill");
-        let elapsed = start.elapsed();
-        assert!(!status.success(), "killed child must not exit successfully");
+    fn pump_lines_survives_invalid_utf8_and_reaches_later_lines() {
+        // F-18: BufRead::lines() errors on the first invalid-UTF-8 line and
+        // disconnects; the byte-based pump must deliver later lines intact.
+        let data: &[u8] = b"\xff\xfe not utf8\n{\"id\":1,\"result\":{}}\npartial";
+        let (tx, rx) = mpsc::channel();
+        pump_lines(std::io::Cursor::new(data), tx);
+        let lines: Vec<String> = rx.iter().collect();
+        assert_eq!(lines.len(), 3, "all lines forwarded: {lines:?}");
         assert!(
-            elapsed < Duration::from_secs(5),
-            "wait_or_kill took {elapsed:?}, expected ~300ms"
+            lines[0].contains('\u{fffd}'),
+            "lossy first line: {}",
+            lines[0]
         );
+        assert_eq!(lines[1], "{\"id\":1,\"result\":{}}");
+        assert_eq!(lines[2], "partial");
+    }
+
+    #[test]
+    fn verify_live_errors_when_the_server_is_immediately_dead() {
+        // A server that exits at once must produce an error verdict, never
+        // Ok(report) with checked=0 (which cmd_verify would exit 0 on).
+        #[cfg(windows)]
+        let dead: Vec<String> = vec!["cmd".into(), "/c".into(), "exit".into(), "3".into()];
+        #[cfg(not(windows))]
+        let dead: Vec<String> = vec!["false".to_string()];
+
+        let frame = |rowid: i64,
+                     seq: i64,
+                     direction: &str,
+                     kind: &str,
+                     method: Option<&str>,
+                     request_id: Option<i64>,
+                     raw: &str| FrameRow {
+            rowid,
+            session_id: 1,
+            seq,
+            ts_us: 1000 + seq,
+            direction: direction.into(),
+            kind: kind.into(),
+            method: method.map(str::to_string),
+            rpc_id: Some("1".into()),
+            request_id,
+            latency_us: None,
+            result_type: None,
+            is_error: false,
+            error_code: None,
+            payload_bytes: raw.len() as i64,
+            raw: raw.into(),
+        };
+        let loaded = LoadedSession {
+            path: "x.db".into(),
+            session: SessionRow {
+                id: 1,
+                uid: "dead-1".into(),
+                server_name: "t".into(),
+                started_at_us: 0,
+                ended_at_us: Some(9999),
+                transport: "stdio".into(),
+                protocol_version: None,
+                client_info: None,
+                server_info: None,
+                command: "fake".into(),
+                dropped_records: 0,
+            },
+            frames: vec![
+                frame(
+                    1,
+                    0,
+                    "c2s",
+                    "request",
+                    Some("tools/list"),
+                    None,
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+                ),
+                frame(
+                    2,
+                    1,
+                    "s2c",
+                    "response",
+                    None,
+                    Some(1),
+                    r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#,
+                ),
+                frame(
+                    3,
+                    2,
+                    "c2s",
+                    "request",
+                    Some("tools/list"),
+                    None,
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+                ),
+                frame(
+                    4,
+                    3,
+                    "s2c",
+                    "response",
+                    None,
+                    Some(3),
+                    r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#,
+                ),
+            ],
+            manifests: vec![],
+        };
+
+        let result = verify_live(
+            &loaded,
+            &dead,
+            &VerifyOptions {
+                allow_mutating: false,
+            },
+        );
+        match result {
+            Err(e) => assert!(format!("{e}").contains("stopped accepting"), "got: {e}"),
+            Ok(report) => panic!(
+                "dead server must be an error verdict, got Ok(checked={}, differed={})",
+                report.checked, report.differed
+            ),
+        }
     }
 }
