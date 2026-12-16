@@ -49,6 +49,18 @@ enum Commands {
         #[arg(required = true, trailing_var_arg = true)]
         command: Vec<String>,
     },
+    /// Put the wrap shim in front of this host's MCP servers (backs up configs).
+    Init {
+        /// Config file(s) to edit; default: auto-detect Claude Code/Desktop/Cursor.
+        #[arg(long)]
+        config: Vec<PathBuf>,
+        /// Show what would change without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Apply without the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Aggregate latency, errors, and context tax from recorded sessions.
     Stats {
         /// Restrict to one session (uid or unique prefix); default: all.
@@ -467,6 +479,36 @@ fn cmd_doctor(json: bool) -> Result<ExitCode> {
     })
 }
 
+/// `mcpflight init`: wrap every stdio server in the host's JSON MCP configs.
+fn cmd_init(config: &[PathBuf], dry_run: bool, yes: bool) -> Result<ExitCode> {
+    let paths = if config.is_empty() {
+        mcpflight::init::detect_configs()
+    } else {
+        config.to_vec()
+    };
+    if paths.is_empty() {
+        eprintln!(
+            "mcpflight init: no MCP config found (looked for ~/.claude.json, ~/.cursor/mcp.json, \
+             %APPDATA%/Claude/claude_desktop_config.json); pass --config <path>"
+        );
+        return Ok(ExitCode::FAILURE);
+    }
+    let reports = mcpflight::init::run_init(&paths, dry_run, yes)?;
+    let wrapped: usize = reports.iter().map(|r| r.wrapped.len()).sum();
+    let backups: usize = reports.iter().filter(|r| r.backup.is_some()).count();
+    if dry_run {
+        eprintln!(
+            "mcpflight init: dry run - {wrapped} server(s) would be wrapped across {} file(s)",
+            reports.len()
+        );
+    } else {
+        eprintln!(
+            "mcpflight init: wrapped {wrapped} server(s) in {backups} file(s) (backups kept next to each config)"
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result: Result<ExitCode> = (|| match &cli.command {
@@ -475,6 +517,11 @@ fn main() -> ExitCode {
             capture_content,
             command,
         } => cmd_wrap(server_name.clone(), capture_content, command),
+        Commands::Init {
+            config,
+            dry_run,
+            yes,
+        } => cmd_init(config, *dry_run, *yes),
         Commands::Stats {
             session,
             json,

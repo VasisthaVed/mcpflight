@@ -60,6 +60,7 @@ mcpflight tui      # timeline viewer, per server / per tool
 | Command | What |
 |---|---|
 | `mcpflight wrap [--server-name N] -- <server command>` | Transparent per-server capture shim |
+| `mcpflight init [--config <path>] [--dry-run]` | Wrap this host's stdio MCP servers in place (backs up configs) |
 | `mcpflight stats [session]` | p50/p95 latency, error rate, context tax |
 | `mcpflight tui [session]` | Multi-session timeline in the terminal |
 | `mcpflight audit [session]` | Anomaly tripwires: manifest drift, suspicious tools, loops… |

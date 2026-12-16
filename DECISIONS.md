@@ -444,6 +444,29 @@ Status: `PROPOSED | ACCEPTED | SUPERSEDED`
   for "o200k_base" keep working. `benches/context_tax.rs` records the tokenizer
   cost (50 tools: o200k ~3.0 ms, cl100k ~4.7 ms).
 
+## D-031 - `init` edits JSON MCP configs in place, with backups
+- **Status**: ACCEPTED
+- **Date**: 2026-12-16
+- **Context**: The council (A6) put first contact at the top of the funnel: today a
+  user must hand-edit one JSON entry per server per client before seeing anything.
+- **Options**:
+  - Print ready-made snippets and let the user paste them (zero risk, little help).
+  - Edit the configs in place after a backup, with a dry run (chosen).
+  - A full interactive wizard (more code, same outcome for three known files).
+- **Decision**: `mcpflight init` scans the known JSON configs (`~/.claude.json`,
+  `%APPDATA%/Claude/claude_desktop_config.json`, `~/.cursor/mcp.json`) or explicit
+  `--config` paths, wraps every stdio entry as
+  `<abs shim> wrap --server-name <name> -- <original command + args>`, skips
+  already-wrapped and remote (`url`) entries, writes `<file>.mcpflight-bak-<micros>`
+  before any write, asks for confirmation unless `--yes`, and writes nothing under
+  `--dry-run`. The shim is the absolute path of the running binary, because GUI
+  hosts do not share the user's shell PATH.
+- **Consequences**: Codex TOML and VS Code settings-style configs are out of v0
+  scope (reported, not edited); remote servers are reported, not wrapped (D-010).
+  The rewrite re-serializes with sorted keys, so the backup is the only verbatim
+  copy of the original - documented in the module. Canonical analysis JSON sorts
+  keys explicitly (`canonical_json`), independent of serde_json's map order.
+
 ## D-028 - cargo-deny CI is current-config and allow-lists transitive licenses
 - **Status**: ACCEPTED
 - **Date**: 2026-12-16

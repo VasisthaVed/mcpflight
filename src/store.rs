@@ -509,13 +509,33 @@ pub fn direction_from_str(s: &str) -> Direction {
     }
 }
 
-/// Canonical compact JSON: parses and re-serializes (serde_json's default
-/// map is key-sorted), so equal values produce equal strings regardless of
-/// input key order or whitespace. Used for manifest hashes and replay
-/// argument matching.
+/// Canonical compact JSON: parses and re-serializes with object keys sorted
+/// recursively, so equal values produce equal strings regardless of input key
+/// order or whitespace - independent of serde_json's map implementation
+/// (which is insertion-ordered in this build). Used for manifest hashes and
+/// replay argument matching.
 pub fn canonical_json(raw_or_value: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(raw_or_value).ok()?;
-    Some(value.to_string())
+    Some(sort_value(value).to_string())
+}
+
+/// Recursively rebuild a JSON value with object keys in lexicographic order.
+fn sort_value(value: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(String, Value)> = map.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k, sort_value(v)))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(sort_value).collect()),
+        other => other,
+    }
 }
 
 /// SHA-256 hex digest of a string (manifest identity / trace ids).

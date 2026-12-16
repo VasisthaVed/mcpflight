@@ -8,6 +8,14 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `mcpflight init`: wraps this host's stdio MCP servers in place (Claude Code,
+  Claude Desktop, Cursor JSON configs), with a timestamped backup before every
+  write and a `--dry-run` mode (D-031).
+- `tui` is now live: follow-tail while a capture runs, an Enter detail pane with
+  the paired request/response, `e`/`t` filters, `?` help, `y` OSC 52 copy (D-030).
+- `dev-fixture` feature: the `fake-server` test fixture binary and its e2e tests
+  are only built when the feature is enabled, so installed releases ship exactly
+  one binary.
 - **Phase 0 foundation**: Cargo scaffold (edition 2024, MSRV 1.89, MIT OR Apache-2.0),
   CI (fmt, clippy `-D warnings`, tests on Linux/macOS/Windows, cargo-deny).
 - Newline-delimited JSON-RPC frame parser (`src/frame/`) with pairing-ready metadata:
