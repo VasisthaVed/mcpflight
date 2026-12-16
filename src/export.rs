@@ -143,9 +143,12 @@ fn connect_with_timeout(host_port: &str) -> Result<TcpStream> {
     }
 }
 
-/// POST an OTLP JSON payload to a collector endpoint over plain HTTP.
-/// Accepts `host:port`, `http://host:port`, or `http://host:port/path`.
-/// HTTPS is rejected explicitly (no TLS stack by design in v0).
+/// POST an OTLP JSON payload to a loopback collector over plain HTTP.
+/// Accepts `host:port`, `http://host:port`, or `http://host:port/path` where
+/// the host is `localhost` or a loopback IP literal (enforced, F-19).
+/// HTTPS and non-loopback hosts are rejected explicitly (no TLS stack and
+/// no plaintext egress by design in v0); use `--format otel` JSON export for
+/// remote backends.
 pub fn post_otlp(endpoint: &str, payload: &Value) -> Result<()> {
     let (host_port, path) = parse_endpoint(endpoint)?;
     let body = payload.to_string();
@@ -180,10 +183,35 @@ fn parse_endpoint(endpoint: &str) -> Result<(String, String)> {
         );
     }
     let ep = ep.strip_prefix("http://").unwrap_or(ep);
-    match ep.split_once('/') {
-        Some((host, rest)) => Ok((host.to_string(), format!("/{rest}"))),
-        None => Ok((ep.to_string(), "/v1/traces".to_string())),
+    let (host, path) = match ep.split_once('/') {
+        Some((host, rest)) => (host.to_string(), format!("/{rest}")),
+        None => (ep.to_string(), "/v1/traces".to_string()),
+    };
+    if !is_loopback_host(&host) {
+        return Err(format!(
+            "OTLP endpoint '{endpoint}' is not loopback: mcpflight pushes only to local collectors in v0 (plaintext HTTP); use the otel JSON export for remote backends"
+        )
+        .into());
     }
+    Ok((host, path))
+}
+
+/// Whether `host:port` (or a bare host) names this machine: `localhost` or a
+/// loopback IP literal, optionally bracketed (`[::1]:4318`).
+fn is_loopback_host(host_port: &str) -> bool {
+    let host = match host_port.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => host_port,
+    };
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.eq_ignore_ascii_case("localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
 }
 
 /// File stem/extension helpers for `export --out` defaults.
@@ -459,5 +487,15 @@ mod tests {
             ("localhost:4318".into(), "/v1/traces".into())
         );
         assert!(parse_endpoint("https://example.com").is_err());
+        // F-19: loopback is enforced, not just documented.
+        assert_eq!(
+            parse_endpoint("http://[::1]:4318/v1/traces").unwrap(),
+            ("[::1]:4318".into(), "/v1/traces".into())
+        );
+        assert!(parse_endpoint("192.168.1.10:4318").is_err());
+        assert!(parse_endpoint("http://example.com:4318").is_err());
+        assert!(parse_endpoint("10.0.0.5:4318/v1/traces").is_err());
+        assert!(is_loopback_host("LOCALHOST:4318"));
+        assert!(!is_loopback_host("host.containers.internal:4318"));
     }
 }
