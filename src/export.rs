@@ -498,4 +498,66 @@ mod tests {
         assert!(is_loopback_host("LOCALHOST:4318"));
         assert!(!is_loopback_host("host.containers.internal:4318"));
     }
+
+    #[test]
+    fn post_otlp_round_trips_against_a_stub_collector() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        // Stub collector: accept one connection, capture the request, reply 200.
+        // This asserts the wire shape (path, headers, semconv attributes)
+        // without needing a real collector (P4-3 scope cut, V0_2_PLAN sec.4).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            while header_end.is_none() {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                header_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+            }
+            let header_end = header_end.expect("request headers");
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let len: usize = headers
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|v| v.trim().parse().unwrap())
+                })
+                .unwrap();
+            while buf.len() < header_end + len {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            String::from_utf8_lossy(&buf).to_string()
+        });
+
+        let payload = otlp_payload(&loaded());
+        post_otlp(&format!("127.0.0.1:{port}"), &payload).unwrap();
+        let request = server.join().unwrap();
+        assert!(
+            request.starts_with("POST /v1/traces HTTP/1.1"),
+            "request line: {}",
+            request.lines().next().unwrap_or("")
+        );
+        assert!(
+            request.contains("\"mcp.method.name\""),
+            "semconv attrs on the wire"
+        );
+        assert!(request.contains("gen_ai.tool.name"));
+        assert!(request.contains("tools/call echo"));
+    }
 }
