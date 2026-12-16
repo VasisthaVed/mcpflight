@@ -489,6 +489,31 @@ Status: `PROPOSED | ACCEPTED | SUPERSEDED`
   `ended_at` stays forever until the user deletes it manually - deliberate: the
   tool never guesses that a store is abandoned.
 
+## D-033 - Manifest hashes are keyed over the unredacted form; context tax is a lower bound
+- **Status**: ACCEPTED
+- **Date**: 2026-12-16
+- **Context**: Redaction happens before disk, so every stored analysis artifact
+  is post-redaction (council finding, confirmed by construction). A `tools/list`
+  change confined to a redacted field was invisible to manifest drift, and the
+  context tax silently measured redacted text - usually fewer tokens than the
+  server actually sent.
+- **Options**:
+  - Store a plain sha256 of the unredacted manifest: exact, but a
+    dictionary-attackable hash of secrets on disk.
+  - HMAC-SHA256 with a per-install key (chosen).
+  - Keep hashing the redacted form (status quo: blind to redacted-field drift).
+- **Decision**: `~/.mcpflight/key` holds 32 random bytes as hex, created on
+  first `wrap` (getrandom). The manifest hash is HMAC-SHA256 over the canonical
+  *unredacted* tools array; the stored canonical form and token estimate remain
+  redacted. `stats` labels context tax a lower bound. A malformed key file is an
+  error, never a silent rotation.
+- **Consequences**: Drift detection is per-install - the same server captured on
+  two machines yields different hashes (they can't be compared anyway without
+  sharing raw secrets). Key-file protection rests on the OS user account
+  (Windows has no chmod). Losing the key resets drift history but loses no
+  recordings. Replay's deterministic placeholders remain P3-5.
+
+
 
 ## D-028 - cargo-deny CI is current-config and allow-lists transitive licenses
 - **Status**: ACCEPTED

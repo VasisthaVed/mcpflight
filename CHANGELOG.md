@@ -8,6 +8,10 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Manifest hashes are now HMACs under a per-install key over the *unredacted*
+  canonical form: a `tools/list` change confined to a redacted field still trips
+  drift detection, while the stored hash stays unattackable. Context tax is
+  labeled a post-redaction lower bound (D-033).
 - `mcpflight prune --older-than <dur> --max-size <size> [--dry-run]` and a
   total-size line in `sessions`: store retention that never deletes a session
   whose capture is still running (D-032).

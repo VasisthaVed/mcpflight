@@ -382,6 +382,9 @@ pub fn format_stats_text(s: &SessionStats) -> String {
                 "    marginals: count([tool]) - count([]), may be negative, sum != total [{}]\n",
                 tax.estimator
             ));
+            out.push_str(
+                "    lower bound: payloads are redacted before storage, so the manifest may differ from what the server sent\n",
+            );
             for tool in tax.tools.iter().take(5) {
                 out.push_str(&format!(
                     "    {:<32} {:+} [{}]\n",

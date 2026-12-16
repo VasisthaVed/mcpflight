@@ -26,7 +26,7 @@ use crate::config;
 use crate::frame::{Direction, Frame, FrameKind};
 use crate::redact::{RedactPolicy, redact_line, scrub_text};
 use crate::stats::estimate_tokens;
-use crate::store::{Result, Store, now_us, sha256_hex};
+use crate::store::{Result, Store, canonical_value, hmac_sha256_hex, now_us, sha256_hex};
 use crate::tree::ProcessTree;
 
 /// One recorded copy of a forwarded line.
@@ -44,6 +44,9 @@ pub struct RecItem {
 pub struct WrapOptions {
     pub server_name: Option<String>,
     pub policy: RedactPolicy,
+    /// Per-install secret for keyed manifest hashes (D-033); `None` falls
+    /// back to unkeyed sha256 of the redacted form.
+    pub manifest_key: Option<Vec<u8>>,
 }
 
 /// Guess a display name for the wrapped server from its command line.
@@ -112,6 +115,7 @@ pub struct Recorder {
     pending_from_client: HashMap<String, (i64, i64)>,
     pending_from_server: HashMap<String, (i64, i64)>,
     last_manifest_hash: Option<String>,
+    manifest_key: Option<Vec<u8>>,
 }
 
 impl Recorder {
@@ -124,7 +128,14 @@ impl Recorder {
             pending_from_client: HashMap::new(),
             pending_from_server: HashMap::new(),
             last_manifest_hash: None,
+            manifest_key: None,
         }
+    }
+
+    /// Key manifest hashes with the per-install secret (D-033).
+    pub fn with_manifest_key(mut self, key: Option<Vec<u8>>) -> Recorder {
+        self.manifest_key = key;
+        self
     }
 
     /// Process one batch of recorded items in a single transaction.
@@ -257,7 +268,9 @@ impl Recorder {
     }
 
     fn capture_manifest(&mut self, frame: &Frame, ts_us: i64) {
-        let Some((hash, canonical, est)) = manifest_snapshot(frame, self.policy) else {
+        let Some((hash, canonical, est)) =
+            manifest_snapshot(frame, self.policy, self.manifest_key.as_deref())
+        else {
             return;
         };
         if self.last_manifest_hash.as_deref() == Some(hash.as_str()) {
@@ -278,17 +291,29 @@ impl Recorder {
 /// the tools array, its hash (the manifest dedup key) and its token estimate.
 /// Returns `None` for frames that are not server responses carrying tools.
 ///
-/// This is the only canonicalization path for manifests - the stored hash and
-/// the dedup hash are the same value by construction.
-fn manifest_snapshot(frame: &Frame, policy: RedactPolicy) -> Option<(String, String, i64)> {
+/// The stored canonical form and the token estimate are redacted; the hash is
+/// taken over the *unredacted* canonical form, keyed with the per-install
+/// secret when one exists (D-033). So a change confined to a redacted field
+/// still moves the dedup/drift key, and the stored hash stays a secret no
+/// dictionary can attack. Without a key the hash falls back to the redacted
+/// form (unkeyed sha256).
+fn manifest_snapshot(
+    frame: &Frame,
+    policy: RedactPolicy,
+    key: Option<&[u8]>,
+) -> Option<(String, String, i64)> {
     if frame.direction != Direction::ServerToClient || frame.kind != FrameKind::Response {
         return None;
     }
     let value: Value = serde_json::from_str(&frame.raw).ok()?;
     let tools = value.get("result")?.get("tools")?.as_array()?;
-    // Canonical form: compact JSON (serde_json default map sorts keys).
-    let canonical = redact_line(&Value::Array(tools.clone()).to_string(), policy);
-    let hash = sha256_hex(&canonical);
+    // Canonical forms: compact JSON with recursively sorted keys.
+    let unredacted = canonical_value(&Value::Array(tools.clone()));
+    let canonical = redact_line(&unredacted, policy);
+    let hash = match key {
+        Some(key) => hmac_sha256_hex(key, &unredacted),
+        None => sha256_hex(&canonical),
+    };
     let est_tokens = estimate_tokens(&canonical) as i64;
     Some((hash, canonical, est_tokens))
 }
@@ -463,7 +488,8 @@ pub fn wrap(opts: &WrapOptions, command: &[String]) -> Result<i32> {
         }
     }
 
-    let recorder = Recorder::new(store, session_id, opts.policy);
+    let recorder =
+        Recorder::new(store, session_id, opts.policy).with_manifest_key(opts.manifest_key.clone());
     let writer_shutdown = shutdown.clone();
     let writer_dropped = dropped.clone();
     let writer =
@@ -748,6 +774,32 @@ mod tests {
         );
         assert!(!manifests[0].canonical.contains("sk-1234567890abcdef"));
         assert!(manifests[0].canonical.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn manifest_hash_is_keyed_over_the_unredacted_form() {
+        // Two tools/list responses differing only in the value of a redacted
+        // field: the stored canonical form is identical, so the unkeyed hash
+        // cannot see the change - but the keyed hash must.
+        let raw1 = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"t","description":"d","inputSchema":{"type":"object"},"token":"aaaa1111"}]}}"#;
+        let raw2 = raw1.replace("aaaa1111", "bbbb2222");
+        let f1 = Frame::parse(Direction::ServerToClient, raw1).unwrap();
+        let f2 = Frame::parse(Direction::ServerToClient, &raw2).unwrap();
+        let key = b"test-key";
+
+        let (h1k, c1k, _) = manifest_snapshot(&f1, RedactPolicy::Redacted, Some(key)).unwrap();
+        let (h2k, c2k, _) = manifest_snapshot(&f2, RedactPolicy::Redacted, Some(key)).unwrap();
+        assert_eq!(c1k, c2k, "stored canonical form is redacted");
+        assert_ne!(h1k, h2k, "keyed hash must see through redaction");
+
+        let (h1u, _, _) = manifest_snapshot(&f1, RedactPolicy::Redacted, None).unwrap();
+        let (h2u, _, _) = manifest_snapshot(&f2, RedactPolicy::Redacted, None).unwrap();
+        assert_eq!(h1u, h2u, "unkeyed fallback hashes the redacted form");
+        assert_ne!(h1k, h1u, "keyed and unkeyed identities differ");
+
+        // Deterministic for the same key and payload.
+        let (again, _, _) = manifest_snapshot(&f1, RedactPolicy::Redacted, Some(key)).unwrap();
+        assert_eq!(h1k, again);
     }
 
     /// Temp store + session for writer-loop tests.

@@ -210,10 +210,22 @@ fn cmd_wrap(
         );
         return Ok(ExitCode::from(2));
     };
+    // Keyed manifest hashes (D-033): a failure here degrades to unkeyed
+    // hashing instead of blocking capture.
+    let manifest_key = match config::load_or_create_key() {
+        Ok(key) => Some(key),
+        Err(e) => {
+            eprintln!(
+                "mcpflight wrap: manifest key unavailable ({e}); manifest hashes fall back to unkeyed sha256"
+            );
+            None
+        }
+    };
     let code = wrap(
         &WrapOptions {
             server_name,
             policy,
+            manifest_key,
         },
         command,
     )?;

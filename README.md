@@ -93,8 +93,10 @@ flowchart LR
 ## Context tax, honestly
 
 Token numbers are *estimates* (canonical tool JSON counted with `o200k_base`, estimator
-labeled on every figure). They are a reproducible index for comparing servers and catching
-regressions — not a billing-exact claim. Methodology: `docs/research/06-fix-study.md`.
+labeled on every figure) and a **lower bound**: payloads are redacted before storage, so a
+manifest can be smaller than what the server sent. They are a reproducible index for
+comparing servers and catching regressions - not a billing-exact claim. Methodology:
+`docs/research/06-fix-study.md`.
 
 ## Roadmap
 

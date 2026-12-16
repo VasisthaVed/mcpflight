@@ -516,7 +516,12 @@ pub fn direction_from_str(s: &str) -> Direction {
 /// replay argument matching.
 pub fn canonical_json(raw_or_value: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(raw_or_value).ok()?;
-    Some(sort_value(value).to_string())
+    Some(canonical_value(&value))
+}
+
+/// Canonical compact JSON of an already-parsed value (see `canonical_json`).
+pub fn canonical_value(value: &serde_json::Value) -> String {
+    sort_value(value.clone()).to_string()
 }
 
 /// Recursively rebuild a JSON value with object keys in lexicographic order.
@@ -543,6 +548,34 @@ pub fn sha256_hex(text: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(text.as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// HMAC-SHA256 hex digest (RFC 2104) - keyed manifest identity (D-033).
+///
+/// Keying the hash of a manifest means a change confined to a redacted field
+/// still moves the drift/dedup key, while the stored value stays a secret no
+/// dictionary can attack.
+pub fn hmac_sha256_hex(key: &[u8], text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    const BLOCK: usize = 64;
+    let mut k = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        k[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    inner.update(k.map(|b| b ^ 0x36));
+    inner.update(text.as_bytes());
+    let inner = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(k.map(|b| b ^ 0x5c));
+    outer.update(inner);
+    outer
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Format epoch microseconds as `YYYY-MM-DD HH:MM:SS.mmm` (UTC).
@@ -600,6 +633,29 @@ mod tests {
             sha256_hex("abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn hmac_matches_rfc4231_vectors() {
+        // RFC 4231 test case 1: key = 0x0b * 20, data = "Hi There".
+        assert_eq!(
+            hmac_sha256_hex(&[0x0bu8; 20], "Hi There"),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // RFC 4231 test case 2: key = "Jefe".
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", "what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // Keys longer than the block size are hashed first (cases 6/7 shape).
+        let long = [0xaau8; 131];
+        assert_eq!(hmac_sha256_hex(&long, "x").len(), 64);
+    }
+
+    #[test]
+    fn canonical_value_sorts_keys_recursively() {
+        let v: serde_json::Value = serde_json::from_str(r#"{"b":1,"a":{"d":2,"c":3}}"#).unwrap();
+        assert_eq!(canonical_value(&v), r#"{"a":{"c":3,"d":2},"b":1}"#);
     }
 
     #[test]
