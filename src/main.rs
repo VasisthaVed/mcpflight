@@ -13,7 +13,7 @@ use mcpflight::config;
 use mcpflight::export::{default_out_name, export_jsonl, otlp_payload, post_otlp};
 use mcpflight::redact::RedactPolicy;
 use mcpflight::relay::{WrapOptions, wrap};
-use mcpflight::replay::serve_mock;
+use mcpflight::replay::serve_mock_with;
 use mcpflight::rules::audit_session;
 use mcpflight::stats::{
     Projection, Tokenizer, estimator_label, format_stats_text, load_sessions, resolve_sessions,
@@ -102,6 +102,11 @@ enum Commands {
         /// this replay took longer than N milliseconds (strictly greater).
         #[arg(long, value_name = "N")]
         max_latency_ms: Option<u64>,
+        /// JSON pointer to strip before matching (repeatable), e.g.
+        /// --ignore-pointer /params/traceId for volatile per-run fields
+        /// beyond the built-in `_meta` handling.
+        #[arg(long = "ignore-pointer", value_name = "POINTER")]
+        ignore_pointers: Vec<String>,
     },
     /// Check a session against a live server. Without --live: drift-check
     /// tools/list only (no calls executed). With --live: re-fire recorded
@@ -578,9 +583,14 @@ fn cmd_verify(
     })
 }
 
-fn cmd_replay(fail_on_error: bool, max_latency_ms: Option<u64>, query: &str) -> Result<ExitCode> {
+fn cmd_replay(
+    fail_on_error: bool,
+    max_latency_ms: Option<u64>,
+    ignore_pointers: &[String],
+    query: &str,
+) -> Result<ExitCode> {
     let loaded = load_one(query)?;
-    let report = serve_mock(&loaded)?;
+    let report = serve_mock_with(&loaded, ignore_pointers)?;
     let mut failed = false;
     if fail_on_error && report.errors > 0 {
         eprintln!(
@@ -759,7 +769,8 @@ fn main() -> ExitCode {
             session,
             fail_on_error,
             max_latency_ms,
-        } => cmd_replay(*fail_on_error, *max_latency_ms, session),
+            ignore_pointers,
+        } => cmd_replay(*fail_on_error, *max_latency_ms, ignore_pointers, session),
         Commands::Verify {
             live,
             allow_mutating,

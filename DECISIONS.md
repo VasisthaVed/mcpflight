@@ -676,3 +676,33 @@ Status: `PROPOSED | ACCEPTED | SUPERSEDED`
 - **Consequences**: JSON rewrites still re-serialize (backup is the verbatim
   original); TOML does not. Non-string Codex args are left alone rather than
   guessed at.
+
+## D-037 - Replay determinism v2: keyed placeholders, re-redact-before-match, declared volatiles, miss diagnostics
+- **Status**: ACCEPTED
+- **Date**: 2026-12-16
+- **Context**: Replay matched a recorded `"[REDACTED]"` as a wildcard for ANY
+  incoming value (D-022), so two calls that differed only in a secret were
+  indistinguishable and strict order was the only disambiguator. Volatile
+  fields beyond `_meta` forced manual editing, and a miss said only "no
+  recorded response".
+- **Options**:
+  - Keep the wildcard (simple, blind).
+  - Store raw secrets to compare exactly (never - that is the thing redaction
+    exists to prevent).
+  - Keyed, value-derived placeholders plus re-redaction before matching
+    (chosen).
+- **Decision**: When a per-install key exists (D-033), redaction emits
+  `[REDACTED:<8 hex HMAC-SHA256>]`; replay re-redacts the incoming request
+  under the same key before matching, so a same-secret call matches and a
+  different-secret call does not (no key installed -> legacy wildcard, so old
+  recordings keep replaying). `replay --ignore-pointer /a/b` strips declared
+  volatile pointers on both sides after the built-in `_meta`/`clientInfo`
+  normalization. A miss reports the nearest unused same-method exchange and
+  the first differing JSON pointer.
+- **Consequences**: Placeholders are stable per secret and key but only
+  comparable within one install (the key). Manifest dedup now keys on the
+  placeholder too: a server returning a fresh secret on every `tools/list`
+  records a new manifest row each time - visible drift, which is the point.
+  Low-entropy secrets stay protected because the digest is keyed (no offline
+  dictionary without the key). Pointer stripping happens after normalization.
+

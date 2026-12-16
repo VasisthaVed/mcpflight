@@ -133,40 +133,189 @@ fn normalize_params(method: &str, params: Option<&Value>) -> Option<Value> {
     Some(params)
 }
 
-/// Recorded value matches incoming value, treating a recorded
-/// `"[REDACTED]"` string as a wildcard for any incoming value: the redactor
-/// replaced a secret only the live client knows. Objects must have the same
-/// keys, arrays the same length and elements match positionally; everything
-/// else compares exactly.
-fn value_matches(recorded: &Value, incoming: &Value) -> bool {
+/// Recorded value matches incoming value.
+///
+/// - A recorded plain `"[REDACTED]"` (legacy/unkeyed recording) is a wildcard
+///   for any incoming value: the redactor replaced a secret only the live
+///   client knows.
+/// - A recorded keyed placeholder `"[REDACTED:<hex>]"` (P3-5) matches only
+///   the identical placeholder - the incoming value was re-redacted under
+///   the same per-install key before matching, so same-secret calls match
+///   and different-secret calls do not. Without a key at replay time
+///   (recording moved to another install) it degrades to the wildcard.
+/// - Objects must have the same keys, arrays the same length with positional
+///   matches; everything else compares exactly.
+fn value_matches(recorded: &Value, incoming: &Value, keyed_strict: bool) -> bool {
     match (recorded, incoming) {
         (Value::String(r), _) if r == "[REDACTED]" => true,
+        (Value::String(r), Value::String(i)) if r.starts_with("[REDACTED:") => {
+            !keyed_strict || r == i
+        }
+        (Value::String(r), _) if r.starts_with("[REDACTED:") => !keyed_strict,
         (Value::Object(r), Value::Object(i)) => {
             r.len() == i.len()
-                && r.iter()
-                    .all(|(k, rv)| i.get(k).is_some_and(|iv| value_matches(rv, iv)))
+                && r.iter().all(|(k, rv)| {
+                    i.get(k)
+                        .is_some_and(|iv| value_matches(rv, iv, keyed_strict))
+                })
         }
         (Value::Array(r), Value::Array(i)) => {
-            r.len() == i.len() && r.iter().zip(i).all(|(rv, iv)| value_matches(rv, iv))
+            r.len() == i.len()
+                && r.iter()
+                    .zip(i)
+                    .all(|(rv, iv)| value_matches(rv, iv, keyed_strict))
         }
         (r, i) => r == i,
     }
 }
 
-fn params_match(method: &str, recorded: Option<&Value>, incoming: Option<&Value>) -> bool {
-    match (
-        normalize_params(method, recorded),
-        normalize_params(method, incoming),
-    ) {
+/// Remove the value at a JSON pointer (`/a/b/0`) if present.
+fn strip_pointer(value: &mut Value, pointer: &str) {
+    let parts: Vec<&str> = pointer.split('/').skip(1).collect();
+    if parts.is_empty() {
+        return;
+    }
+    fn step<'a>(cur: &'a mut Value, parts: &[&str]) -> Option<&'a mut Value> {
+        match cur {
+            Value::Object(map) => map.get_mut(parts[0]),
+            Value::Array(items) => parts[0]
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| items.get_mut(i)),
+            _ => None,
+        }
+    }
+    if parts.len() == 1 {
+        match value {
+            Value::Object(map) => {
+                map.remove(parts[0]);
+            }
+            Value::Array(items) => {
+                if let Ok(i) = parts[0].parse::<usize>()
+                    && i < items.len()
+                {
+                    items.remove(i);
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+    if let Some(parent) = step(value, &parts[..parts.len() - 1]) {
+        strip_pointer(parent, &format!("/{}", parts[parts.len() - 1]));
+    }
+}
+
+/// First pointer where `recorded` and `incoming` disagree under
+/// `value_matches` semantics (miss diagnostics, P3-5).
+fn first_diff(
+    recorded: &Value,
+    incoming: &Value,
+    keyed_strict: bool,
+    path: &str,
+) -> Option<String> {
+    match (recorded, incoming) {
+        (Value::String(r), Value::String(i)) if r == "[REDACTED]" => None,
+        (Value::String(r), Value::String(i)) if r.starts_with("[REDACTED:") => {
+            if keyed_strict && r != i {
+                Some(path.to_string())
+            } else {
+                None
+            }
+        }
+        (Value::Object(r), Value::Object(i)) => {
+            for (k, rv) in r {
+                match i.get(k) {
+                    Some(iv) => {
+                        if let Some(p) = first_diff(rv, iv, keyed_strict, &format!("{path}/{k}")) {
+                            return Some(p);
+                        }
+                    }
+                    None => return Some(format!("{path}/{k}")),
+                }
+            }
+            if r.len() != i.len() {
+                return Some(path.to_string());
+            }
+            None
+        }
+        (Value::Array(r), Value::Array(i)) => {
+            if r.len() != i.len() {
+                return Some(path.to_string());
+            }
+            for (idx, (rv, iv)) in r.iter().zip(i).enumerate() {
+                if let Some(p) = first_diff(rv, iv, keyed_strict, &format!("{path}/{idx}")) {
+                    return Some(p);
+                }
+            }
+            None
+        }
+        (r, i) => {
+            if r == i {
+                None
+            } else {
+                Some(path.to_string())
+            }
+        }
+    }
+}
+
+/// Matching view after normalization, pointer stripping, and (keyed)
+/// re-redaction of the incoming side. See `params_match`.
+fn match_view(
+    method: &str,
+    params: Option<&Value>,
+    ignore_pointers: &[String],
+    redact_incoming: Option<&[u8]>,
+) -> Option<Value> {
+    let mut view = normalize_params(method, params)?;
+    for pointer in ignore_pointers {
+        strip_pointer(&mut view, pointer);
+    }
+    if let Some(key) = redact_incoming {
+        view = crate::redact::redact_value(&view, Some(key));
+    }
+    // An object emptied by stripping behaves as absent, like _meta-only.
+    if let Value::Object(map) = &view
+        && map.is_empty()
+    {
+        return None;
+    }
+    Some(view)
+}
+
+fn params_match(
+    method: &str,
+    recorded: Option<&Value>,
+    incoming: Option<&Value>,
+    ignore_pointers: &[String],
+    key: Option<&[u8]>,
+) -> bool {
+    let recorded_view = match_view(method, recorded, ignore_pointers, None);
+    let incoming_view = match_view(method, incoming, ignore_pointers, key);
+    match (recorded_view, incoming_view) {
         (None, None) => true,
-        (Some(r), Some(i)) => value_matches(&r, &i),
+        (Some(r), Some(i)) => value_matches(&r, &i, key.is_some()),
         _ => false,
     }
 }
 
-fn request_matches(recorded: &FrameRow, method: &str, params: Option<&Value>) -> bool {
+fn request_matches(
+    recorded: &FrameRow,
+    method: &str,
+    params: Option<&Value>,
+    ignore_pointers: &[String],
+    key: Option<&[u8]>,
+) -> bool {
     let (recorded_method, recorded_params) = shape_of_row(recorded);
-    recorded_method == method && params_match(method, recorded_params.as_ref(), params)
+    recorded_method == method
+        && params_match(
+            method,
+            recorded_params.as_ref(),
+            params,
+            ignore_pointers,
+            key,
+        )
 }
 
 /// Find the first unused exchange matching `method` + `params`. Strict-order
@@ -178,12 +327,55 @@ pub fn find_exchange(
     used: &[bool],
     method: &str,
     params: Option<&Value>,
+    ignore_pointers: &[String],
+    key: Option<&[u8]>,
 ) -> Option<usize> {
     exchanges
         .iter()
         .enumerate()
-        .find(|(pos, ex)| !used[*pos] && request_matches(&frames[ex.request_idx], method, params))
+        .find(|(pos, ex)| {
+            !used[*pos]
+                && request_matches(
+                    &frames[ex.request_idx],
+                    method,
+                    params,
+                    ignore_pointers,
+                    key,
+                )
+        })
         .map(|(pos, _)| pos)
+}
+
+/// Explain the closest miss for an unmatched request (P3-5 diagnostics):
+/// the first unused recorded exchange with the same method, and the JSON
+/// pointer where its params first differ from the incoming ones.
+fn nearest_miss(
+    frames: &[FrameRow],
+    exchanges: &[Exchange],
+    used: &[bool],
+    method: &str,
+    params: Option<&Value>,
+    ignore_pointers: &[String],
+    key: Option<&[u8]>,
+) -> String {
+    let Some(ex_idx) = exchanges
+        .iter()
+        .enumerate()
+        .find(|(pos, ex)| !used[*pos] && shape_of_row(&frames[ex.request_idx]).0 == method)
+        .map(|(pos, _)| pos)
+    else {
+        return format!("; no unused recorded {method} exchange");
+    };
+    let (_, recorded_params) = shape_of_row(&frames[exchanges[ex_idx].request_idx]);
+    let recorded_view = match_view(method, recorded_params.as_ref(), ignore_pointers, None);
+    let incoming_view = match_view(method, params, ignore_pointers, key);
+    match (&recorded_view, &incoming_view) {
+        (Some(r), Some(i)) => match first_diff(r, i, key.is_some(), "/params") {
+            Some(pointer) => format!("; nearest recorded {method} differs at {pointer}"),
+            None => format!("; nearest recorded {method} agrees on params (already consumed?)"),
+        },
+        _ => format!("; nearest recorded {method} has different params shape"),
+    }
 }
 
 fn incoming_id(raw: &str) -> Value {
@@ -205,18 +397,43 @@ fn with_id(raw: &str, id: &Value) -> String {
 
 /// Serve the recording as a mock MCP server on stdio until EOF.
 pub fn serve_mock(loaded: &LoadedSession) -> Result<ReplayReport> {
+    serve_mock_with(loaded, &[])
+}
+
+/// `serve_mock` with declared volatile JSON pointers stripped before
+/// matching (P3-5), e.g. `--ignore-pointer /params/_meta/traceId` beyond the
+/// built-in `_meta` handling. The per-install key, when installed, enables
+/// keyed-placeholder matching (P3-5).
+pub fn serve_mock_with(loaded: &LoadedSession, ignore_pointers: &[String]) -> Result<ReplayReport> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    serve_mock_stream(loaded, BufReader::new(stdin.lock()), stdout.lock())
+    let key = crate::config::load_key();
+    serve_mock_stream_opts(
+        loaded,
+        BufReader::new(stdin.lock()),
+        stdout.lock(),
+        ignore_pointers,
+        key.as_deref(),
+    )
 }
 
 /// Serve the recording from `reader` to `out` until EOF, tallying a
-/// [`ReplayReport`]. Split from [`serve_mock`] so the tally is testable
-/// without touching the process's real stdio.
+/// [`ReplayReport`]. Test-only convenience over `serve_mock_stream_opts`.
+#[cfg(test)]
 fn serve_mock_stream(
+    loaded: &LoadedSession,
+    reader: impl BufRead,
+    out: impl Write,
+) -> Result<ReplayReport> {
+    serve_mock_stream_opts(loaded, reader, out, &[], None)
+}
+
+fn serve_mock_stream_opts(
     loaded: &LoadedSession,
     mut reader: impl BufRead,
     mut out: impl Write,
+    ignore_pointers: &[String],
+    key: Option<&[u8]>,
 ) -> Result<ReplayReport> {
     let frames = &loaded.frames;
     let exchanges = build_exchanges(frames);
@@ -239,7 +456,15 @@ fn serve_mock_stream(
         }
         let (method, params) = shape_of_line(&frame.raw);
         let id = incoming_id(&frame.raw);
-        match find_exchange(frames, &exchanges, &used, &method, params.as_ref()) {
+        match find_exchange(
+            frames,
+            &exchanges,
+            &used,
+            &method,
+            params.as_ref(),
+            ignore_pointers,
+            key,
+        ) {
             Some(ex_idx) => {
                 used[ex_idx] = true;
                 report.served += 1;
@@ -283,12 +508,22 @@ fn serve_mock_stream(
             }
             None => {
                 report.errors += 1;
+                let method_name = frame.method.as_deref().unwrap_or("?");
+                let diag = nearest_miss(
+                    frames,
+                    &exchanges,
+                    &used,
+                    method_name,
+                    params.as_ref(),
+                    ignore_pointers,
+                    key,
+                );
                 writeln!(
                     out,
                     "{}",
                     serde_json::json!({
                         "jsonrpc": "2.0", "id": id,
-                        "error": {"code": -32000, "message": format!("mcpflight replay: no recorded response for {} (strict mock replay)", frame.method.as_deref().unwrap_or("?"))}
+                        "error": {"code": -32000, "message": format!("mcpflight replay: no recorded response for {method_name} (strict mock replay){diag}")}
                     })
                 )?;
             }
@@ -410,11 +645,11 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"arguments":{"text":"hi"},"name":"echo"}}"#,
         );
         // Key-order differences in params must not matter.
-        let found = find_exchange(&f, &ex, &used, &method, params.as_ref());
+        let found = find_exchange(&f, &ex, &used, &method, params.as_ref(), &[], None);
         assert_eq!(found, Some(1));
         used[1] = true;
         assert_eq!(
-            find_exchange(&f, &ex, &used, &method, params.as_ref()),
+            find_exchange(&f, &ex, &used, &method, params.as_ref(), &[], None),
             None
         );
     }
@@ -428,7 +663,7 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hi"},"_meta":{"progressToken":"abc","traceparent":"00-xyz"}}}"#,
         );
         assert_eq!(
-            find_exchange(&f, &ex, &used, &method, params.as_ref()),
+            find_exchange(&f, &ex, &used, &method, params.as_ref(), &[], None),
             Some(1)
         );
     }
@@ -459,7 +694,7 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":9,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"live-client","version":"9.9"}}}"#,
         );
         assert_eq!(
-            find_exchange(&f, &ex, &used, &method, params.as_ref()),
+            find_exchange(&f, &ex, &used, &method, params.as_ref(), &[], None),
             Some(0)
         );
 
@@ -468,7 +703,7 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":9,"method":"initialize","params":{"protocolVersion":"1999-01-01","capabilities":{},"clientInfo":{"name":"live-client","version":"9.9"}}}"#,
         );
         assert_eq!(
-            find_exchange(&f, &ex, &used, &method, params.as_ref()),
+            find_exchange(&f, &ex, &used, &method, params.as_ref(), &[], None),
             None
         );
     }
@@ -516,13 +751,13 @@ mod tests {
         let (method, params) = shape_of_line(
             r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"login","arguments":{"token":"s3cr3t"}}}"#,
         );
-        let found = find_exchange(&f, &ex, &used, &method, params.as_ref());
+        let found = find_exchange(&f, &ex, &used, &method, params.as_ref(), &[], None);
         assert_eq!(found, Some(0));
         used[0] = true;
 
         // The same live value does NOT match a non-redacted recording.
         assert_eq!(
-            find_exchange(&f, &ex, &used, &method, params.as_ref()),
+            find_exchange(&f, &ex, &used, &method, params.as_ref(), &[], None),
             None
         );
 
@@ -531,7 +766,7 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"login","arguments":{"token":"recorded-literal"}}}"#,
         );
         assert_eq!(
-            find_exchange(&f, &ex, &used, &method, params.as_ref()),
+            find_exchange(&f, &ex, &used, &method, params.as_ref(), &[], None),
             Some(1)
         );
     }
@@ -617,6 +852,73 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains(r#""id":10"#), "id rewrite: {text}");
         assert!(text.contains(r#""id":11"#), "id rewrite: {text}");
+    }
+
+    #[test]
+    fn keyed_placeholders_distinguish_secrets_and_pointers_strip_volatile() {
+        use crate::redact::{RedactPolicy, redact_line_keyed};
+        let key: &[u8] = b"replay-test-key";
+        // Recorded line as capture would store it: token value keyed-redacted.
+        let recorded = redact_line_keyed(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"login","arguments":{"token":"s3cr3t-value","trace":"run-1"}}}"#,
+            RedactPolicy::Redacted,
+            Some(key),
+        );
+        assert!(
+            recorded.contains("[REDACTED:"),
+            "keyed placeholder: {recorded}"
+        );
+        assert!(!recorded.contains("s3cr3t-value"));
+        let f = vec![
+            row(0, "c2s", "request", Some("tools/call"), &recorded, None),
+            row(
+                1,
+                "s2c",
+                "response",
+                None,
+                r#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#,
+                Some(1),
+            ),
+        ];
+
+        // Same secret + different volatile trace, stripped by pointer: serves.
+        let input = format!(
+            "{}\n",
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"login","arguments":{"token":"s3cr3t-value","trace":"run-2"}}}"#
+        );
+        let mut out = Vec::new();
+        let report = serve_mock_stream_opts(
+            &loaded(f.clone()),
+            input.as_bytes(),
+            &mut out,
+            &["/arguments/trace".to_string()],
+            Some(key),
+        )
+        .unwrap();
+        assert_eq!(report.served, 1, "same secret must serve: {report:?}");
+        assert_eq!(report.errors, 0);
+
+        // Different secret: miss, with a diagnostic naming the differing path.
+        let input2 = format!(
+            "{}\n",
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"login","arguments":{"token":"wrong-value","trace":"run-2"}}}"#
+        );
+        let mut out = Vec::new();
+        let report = serve_mock_stream_opts(
+            &loaded(f),
+            input2.as_bytes(),
+            &mut out,
+            &["/arguments/trace".to_string()],
+            Some(key),
+        )
+        .unwrap();
+        assert_eq!(report.served, 0);
+        assert_eq!(report.errors, 1);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("differs at /params/arguments/token"),
+            "miss diagnostic: {text}"
+        );
     }
 
     #[test]

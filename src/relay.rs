@@ -24,7 +24,7 @@ use serde_json::Value;
 
 use crate::config;
 use crate::frame::{Direction, Frame, FrameKind};
-use crate::redact::{RedactPolicy, redact_line, scrub_text};
+use crate::redact::{RedactPolicy, redact_line_keyed, scrub_text};
 use crate::stats::estimate_tokens;
 use crate::store::{Result, Store, canonical_value, hmac_sha256_hex, now_us, sha256_hex};
 use crate::tree::ProcessTree;
@@ -178,7 +178,7 @@ impl Recorder {
         let Some(frame) = Frame::parse_bytes(item.direction, &item.line) else {
             return Ok(());
         };
-        let stored_raw = redact_line(&frame.raw, self.policy);
+        let stored_raw = redact_line_keyed(&frame.raw, self.policy, self.manifest_key.as_deref());
         let seq = self.seq;
         self.seq += 1;
 
@@ -255,7 +255,10 @@ impl Recorder {
         {
             let _ = self.store.conn().execute(
                 "UPDATE sessions SET client_info = ?1 WHERE id = ?2 AND client_info IS NULL",
-                params![redact_line(&ci.to_string(), self.policy), self.session_id],
+                params![
+                    redact_line_keyed(&ci.to_string(), self.policy, self.manifest_key.as_deref()),
+                    self.session_id
+                ],
             );
         }
         // Server info + protocol version from the handshake response.
@@ -271,7 +274,14 @@ impl Recorder {
             if let Some(si) = result.get("serverInfo") {
                 let _ = self.store.conn().execute(
                     "UPDATE sessions SET server_info = ?1 WHERE id = ?2 AND server_info IS NULL",
-                    params![redact_line(&si.to_string(), self.policy), self.session_id],
+                    params![
+                        redact_line_keyed(
+                            &si.to_string(),
+                            self.policy,
+                            self.manifest_key.as_deref()
+                        ),
+                        self.session_id
+                    ],
                 );
             }
         }
@@ -326,7 +336,7 @@ fn manifest_snapshot(
     let tools = value.get("result")?.get("tools")?.as_array()?;
     // Canonical forms: compact JSON with recursively sorted keys.
     let unredacted = canonical_value(&Value::Array(tools.clone()));
-    let canonical = redact_line(&unredacted, policy);
+    let canonical = redact_line_keyed(&unredacted, policy, key);
     let hash = match key {
         Some(key) => hmac_sha256_hex(key, &unredacted),
         None => sha256_hex(&canonical),
@@ -874,8 +884,9 @@ mod tests {
     #[test]
     fn manifest_hash_is_keyed_over_the_unredacted_form() {
         // Two tools/list responses differing only in the value of a redacted
-        // field: the stored canonical form is identical, so the unkeyed hash
-        // cannot see the change - but the keyed hash must.
+        // field. Keyed (P3-5): the placeholder is value-derived, so both the
+        // stored canonical form and the hash reveal *that* the secret changed
+        // (never the secret itself). Unkeyed: both collapse to [REDACTED].
         let raw1 = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"t","description":"d","inputSchema":{"type":"object"},"token":"aaaa1111"}]}}"#;
         let raw2 = raw1.replace("aaaa1111", "bbbb2222");
         let f1 = Frame::parse(Direction::ServerToClient, raw1).unwrap();
@@ -884,17 +895,26 @@ mod tests {
 
         let (h1k, c1k, _) = manifest_snapshot(&f1, RedactPolicy::Redacted, Some(key)).unwrap();
         let (h2k, c2k, _) = manifest_snapshot(&f2, RedactPolicy::Redacted, Some(key)).unwrap();
-        assert_eq!(c1k, c2k, "stored canonical form is redacted");
+        assert!(
+            !c1k.contains("aaaa1111"),
+            "stored canonical never holds the secret"
+        );
+        assert_ne!(
+            c1k, c2k,
+            "keyed placeholders are value-derived: a changed secret changes the stored form"
+        );
         assert_ne!(h1k, h2k, "keyed hash must see through redaction");
 
-        let (h1u, _, _) = manifest_snapshot(&f1, RedactPolicy::Redacted, None).unwrap();
-        let (h2u, _, _) = manifest_snapshot(&f2, RedactPolicy::Redacted, None).unwrap();
+        // Same secret twice dedupes to the identical keyed identity.
+        let (h1k_again, c1k_again, _) =
+            manifest_snapshot(&f1, RedactPolicy::Redacted, Some(key)).unwrap();
+        assert_eq!((h1k.clone(), c1k.clone()), (h1k_again, c1k_again));
+
+        let (h1u, c1u, _) = manifest_snapshot(&f1, RedactPolicy::Redacted, None).unwrap();
+        let (h2u, c2u, _) = manifest_snapshot(&f2, RedactPolicy::Redacted, None).unwrap();
+        assert_eq!(c1u, c2u, "unkeyed canonical is the plain placeholder");
         assert_eq!(h1u, h2u, "unkeyed fallback hashes the redacted form");
         assert_ne!(h1k, h1u, "keyed and unkeyed identities differ");
-
-        // Deterministic for the same key and payload.
-        let (again, _, _) = manifest_snapshot(&f1, RedactPolicy::Redacted, Some(key)).unwrap();
-        assert_eq!(h1k, again);
     }
 
     /// Temp store + session for writer-loop tests.

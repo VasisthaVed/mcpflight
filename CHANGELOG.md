@@ -40,6 +40,11 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Replay determinism v2 (P3-5): redacted secrets now use keyed,
+  value-derived placeholders and replay re-redacts the incoming request
+  before matching, so same-secret calls match and different-secret calls do
+  not; `--ignore-pointer` declares volatile fields; misses name the first
+  differing JSON pointer (D-037).
 - Recorder: a failed batch now rolls back its in-memory state (seq, pairing
   maps, manifest hash) together with the SQL transaction, and its frames are
   counted in the persisted dropped counter instead of vanishing after a log

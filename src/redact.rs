@@ -23,6 +23,23 @@
 
 use serde_json::Value;
 
+use crate::store::hmac_sha256_hex;
+
+/// The replacement text for one redacted secret.
+///
+/// Unkeyed (legacy/default): the plain `[REDACTED]` placeholder. Keyed
+/// (P3-5): `[REDACTED:<8 hex>]` from HMAC-SHA256 under the per-install key -
+/// deterministic per secret value, so replay can re-redact the incoming
+/// request and distinguish "same secret" from "different secret" (two
+/// different tokens get different placeholders) without storing attackable
+/// hashes of low-entropy secrets.
+fn placeholder(secret: &str, key: Option<&[u8]>) -> String {
+    match key {
+        Some(k) => format!("[REDACTED:{}]", &hmac_sha256_hex(k, secret)[..8]),
+        None => "[REDACTED]".to_string(),
+    }
+}
+
 /// How aggressively captured payloads are scrubbed before storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedactPolicy {
@@ -158,6 +175,12 @@ fn is_sensitive_key(key: &str) -> bool {
 /// loses debuggability. Deterministic placeholder keeps replay matching
 /// stable between record and replay (same input → same placeholder).
 pub fn scrub_text(text: &str) -> String {
+    scrub_text_keyed(text, None)
+}
+
+/// `scrub_text` with an optional per-install key for value-derived
+/// placeholders (see `placeholder`).
+pub fn scrub_text_keyed(text: &str, key: Option<&[u8]>) -> String {
     let mut out = String::with_capacity(text.len());
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -167,7 +190,7 @@ pub fn scrub_text(text: &str) -> String {
         // must not be read as `…sk-assessment`.
         let at_boundary = i == 0 || !is_word_byte(bytes[i - 1]);
         if let Some(len) = match_token_shape(rest, at_boundary) {
-            out.push_str("[REDACTED]");
+            out.push_str(&placeholder(&rest[..len], key));
             i += len;
         } else {
             // Push one full UTF-8 char.
@@ -275,24 +298,24 @@ fn match_token_shape(s: &str, at_boundary: bool) -> Option<usize> {
     None
 }
 
-fn scrub_value(value: &mut Value) {
+fn scrub_value(value: &mut Value, key: Option<&[u8]>) {
     match value {
         Value::Object(map) => {
-            for (key, v) in map.iter_mut() {
-                if is_sensitive_key(key) {
-                    redact_sensitive(v);
+            for (key_name, v) in map.iter_mut() {
+                if is_sensitive_key(key_name) {
+                    redact_sensitive(v, key);
                 } else {
-                    scrub_value(v);
+                    scrub_value(v, key);
                 }
             }
         }
         Value::Array(items) => {
             for item in items {
-                scrub_value(item);
+                scrub_value(item, key);
             }
         }
         Value::String(s) => {
-            *s = scrub_text(s);
+            *s = scrub_text_keyed(s, key);
         }
         _ => {}
     }
@@ -305,26 +328,31 @@ fn scrub_value(value: &mut Value) {
 /// nested sensitive keys keep applying their own rules. This is what keeps a
 /// tool parameter named `token` from losing its whole JSON schema while still
 /// hiding a `default` value.
-fn redact_sensitive(value: &mut Value) {
+fn redact_sensitive(value: &mut Value, key: Option<&[u8]>) {
     match value {
-        Value::String(s) => *s = "[REDACTED]".to_string(),
-        Value::Number(_) | Value::Bool(_) => *value = Value::String("[REDACTED]".to_string()),
+        Value::String(s) => {
+            let secret = std::mem::take(s);
+            *s = placeholder(&secret, key);
+        }
+        Value::Number(_) | Value::Bool(_) => {
+            *value = Value::String(placeholder(&value.to_string(), key));
+        }
         Value::Array(items) => {
             for item in items {
-                redact_sensitive(item);
+                redact_sensitive(item, key);
             }
         }
         Value::Object(map) => {
-            for (key, v) in map.iter_mut() {
-                if is_sensitive_key(key) {
-                    redact_sensitive(v);
-                } else if is_schema_structural_key(key) {
+            for (key_name, v) in map.iter_mut() {
+                if is_sensitive_key(key_name) {
+                    redact_sensitive(v, key);
+                } else if is_schema_structural_key(key_name) {
                     // Keep the keyword but never its raw text: scrub_value runs
                     // scrub_text over every string inside, so a description that
                     // embeds a token shape is still redacted.
-                    scrub_value(v);
+                    scrub_value(v, key);
                 } else {
-                    redact_sensitive(v);
+                    redact_sensitive(v, key);
                 }
             }
         }
@@ -335,16 +363,31 @@ fn redact_sensitive(value: &mut Value) {
 /// Redact one raw JSON-RPC line according to `policy`.
 /// Non-JSON input gets text scrubbing only.
 pub fn redact_line(raw: &str, policy: RedactPolicy) -> String {
+    redact_line_keyed(raw, policy, None)
+}
+
+/// `redact_line` with an optional per-install key for value-derived
+/// placeholders (P3-5). Replay re-redacts incoming requests with the same
+/// key so placeholder equality distinguishes same-secret from
+/// different-secret calls.
+pub fn redact_line_keyed(raw: &str, policy: RedactPolicy, key: Option<&[u8]>) -> String {
     if !policy.scrubs() {
         return raw.to_string();
     }
     match serde_json::from_str::<Value>(raw) {
         Ok(mut value) => {
-            scrub_value(&mut value);
+            scrub_value(&mut value, key);
             value.to_string()
         }
-        Err(_) => scrub_text(raw),
+        Err(_) => scrub_text_keyed(raw, key),
     }
+}
+
+/// Redact an already-parsed value (replay-side incoming params, P3-5).
+pub fn redact_value(value: &Value, key: Option<&[u8]>) -> Value {
+    let mut out = value.clone();
+    scrub_value(&mut out, key);
+    out
 }
 
 #[cfg(test)]
@@ -358,6 +401,38 @@ mod tests {
         assert!(out.contains("[REDACTED]"));
         assert!(!out.contains("abc123"));
         assert!(out.contains("/tmp/ok"));
+    }
+
+    #[test]
+    fn keyed_placeholders_are_deterministic_per_secret() {
+        let key: &[u8] = b"redact-test-key";
+        let line = |secret: &str| {
+            redact_line_keyed(
+                &format!(r#"{{"arguments":{{"token":"{secret}"}}}}"#),
+                RedactPolicy::Redacted,
+                Some(key),
+            )
+        };
+        let a1 = line("s3cr3t-value");
+        let a2 = line("s3cr3t-value");
+        let b = line("other-value");
+        assert_eq!(a1, a2, "same secret + same key = same placeholder");
+        assert_ne!(a1, b, "different secrets get different placeholders");
+        assert!(a1.contains("[REDACTED:"), "keyed form: {a1}");
+        assert!(!a1.contains("s3cr3t-value"));
+        // A different key yields a different placeholder for the same secret.
+        let other_key = redact_line_keyed(
+            r#"{"arguments":{"token":"s3cr3t-value"}}"#,
+            RedactPolicy::Redacted,
+            Some(b"another-key"),
+        );
+        assert_ne!(a1, other_key);
+        // Unkeyed stays the plain legacy placeholder.
+        let plain = redact_line(
+            r#"{"arguments":{"token":"s3cr3t-value"}}"#,
+            RedactPolicy::Redacted,
+        );
+        assert!(plain.contains("[REDACTED]") && !plain.contains("[REDACTED:"));
     }
 
     #[test]

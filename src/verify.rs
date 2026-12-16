@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::redact::{RedactPolicy, redact_line};
+use crate::redact::{RedactPolicy, redact_line, redact_line_keyed};
 use crate::stats::{LoadedSession, frame_tool_name};
 use crate::store::{FrameRow, Result, canonical_value, hmac_sha256_hex, sha256_hex};
 use crate::tree::ProcessTree;
@@ -116,10 +116,18 @@ enum ResponseMatch {
 /// or if redacting the live response makes it equal. The fallback can only
 /// bridge spans the redactor replaces with a placeholder, so a difference in
 /// any other field still counts as a difference.
-fn compare_response(expected_raw: &str, actual_raw: &str) -> ResponseMatch {
+fn compare_response(expected_raw: &str, actual_raw: &str, key: Option<&[u8]>) -> ResponseMatch {
     let expected = canonical_stripped(expected_raw);
     if canonical_stripped(actual_raw) == expected {
         return ResponseMatch::Exact;
+    }
+    // Keyed first (P3-5 recordings), then plain (legacy recordings whose
+    // placeholders carry no key digest).
+    if let Some(k) = key {
+        let redacted = redact_line_keyed(actual_raw, RedactPolicy::Redacted, Some(k));
+        if canonical_stripped(&redacted) == expected {
+            return ResponseMatch::AfterRedaction;
+        }
     }
     let redacted = redact_line(actual_raw, RedactPolicy::Redacted);
     if canonical_stripped(&redacted) == expected {
@@ -308,6 +316,9 @@ pub fn verify_live(
         return Err("verify: empty server command".into());
     }
     let read_only = read_only_map(loaded);
+    // Keyed placeholders (P3-5): the same per-install key used at capture
+    // time, when one is installed.
+    let manifest_key = crate::config::load_key();
     let mut report = VerifyReport::default();
 
     // Spawn under a process tree (F-18): a verified server that spawns
@@ -398,7 +409,8 @@ pub fn verify_live(
 
         report.checked += 1;
         match actual_raw {
-            Some(actual) => match compare_response(&expected.raw, &actual) {
+            Some(actual) => match compare_response(&expected.raw, &actual, manifest_key.as_deref())
+            {
                 ResponseMatch::Exact => report.matched += 1,
                 ResponseMatch::AfterRedaction => {
                     report.matched += 1;
@@ -528,7 +540,7 @@ mod tests {
         let expected = r#"{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"[REDACTED]"}],"token":"[REDACTED]"}}"#;
         let actual = r#"{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"sk-1234567890abcdef"}],"token":"sk-1234567890abcdef"}}"#;
         assert_eq!(
-            compare_response(expected, actual),
+            compare_response(expected, actual, None),
             ResponseMatch::AfterRedaction
         );
 
@@ -536,10 +548,16 @@ mod tests {
         let expected =
             r#"{"id":8,"result":{"content":[{"type":"text","text":"[REDACTED]"}],"status":"ok"}}"#;
         let actual = r#"{"id":8,"result":{"content":[{"type":"text","text":"sk-1234567890abcdef"}],"status":"failed"}}"#;
-        assert_eq!(compare_response(expected, actual), ResponseMatch::Different);
+        assert_eq!(
+            compare_response(expected, actual, None),
+            ResponseMatch::Different
+        );
 
         // Unchanged responses are an exact match, not a redaction match.
-        assert_eq!(compare_response(expected, expected), ResponseMatch::Exact);
+        assert_eq!(
+            compare_response(expected, expected, None),
+            ResponseMatch::Exact
+        );
     }
 
     #[test]
