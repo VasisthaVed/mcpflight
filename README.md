@@ -13,6 +13,8 @@ replay sessions safely in CI. Local-first, redacted by default, zero telemetry.
 ![Rust](https://img.shields.io/badge/Rust-edition%202024-dea584.svg)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)
 
+![mcpflight demo - capture, stats, replay](docs/assets/demo.gif)
+
 </div>
 
 ## 60 seconds to your first number
@@ -36,8 +38,7 @@ Prefer to do it by hand? Put the shim in front of a server yourself:
 
 > **Transport scope:** v0 captures **stdio** servers (via `wrap -- <command>`) and
 > **Streamable HTTP** servers (via `mcpflight wrap --url <upstream> --listen
-> 127.0.0.1:8765` — point your client's URL at the listen address). See
-> `docs/plans/V0_2_PLAN.md` (P1-9, D-035).
+> 127.0.0.1:8765` — point your client's URL at the listen address; D-035).
 
 ## Why
 
@@ -133,11 +134,10 @@ mcpflight is the audit layer you own. Threat model: `docs/explanation/threat-mod
 | P3 Replay + verify | ✅ safe mock replay + CI gates, gated live verify |
 | P4 OTel export | ✅ MCP semconv spans, JSON + OTLP/HTTP push (loopback) |
 | P5 Baselines + rules | ✅ manifest hash/drift, 12 anomaly tripwires, evaluation protocol doc |
-| P6 Launch | 🚧 release workflow + docs ready; v0.1.0 publish |
+| P6 Launch | ✅ v0.1.0 + v0.2.0 on crates.io and GitHub Releases |
 
-Detail: [`docs/plans/PLAN.md`](docs/plans/PLAN.md) ·
-Execution plan: [`docs/plans/PLAN.md`](docs/plans/PLAN.md) ·
-Council review: [`docs/plans/COUNCIL_PLAN.md`](docs/plans/COUNCIL_PLAN.md)
+Detail: [`docs/design/ARCHITECTURE.md`](docs/design/ARCHITECTURE.md) ·
+Decision log: [`DECISIONS.md`](DECISIONS.md)
 
 ## Development
 
@@ -150,14 +150,13 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | cargo run --bin fake-ser
 ```
 
 Rust ≥ 1.89 (edition 2024). Contributions welcome - start with
-[`CONTRIBUTING.md`](CONTRIBUTING.md); the process (evidence-based, one logical change per
-commit) lives in [`docs/engineering/CODING_TRAIL.md`](docs/engineering/CODING_TRAIL.md).
+[`CONTRIBUTING.md`](CONTRIBUTING.md); the process is evidence-based, one logical
+change per commit.
 
 ## Documentation map
 
 | Path | What |
 |---|---|
-| [`docs/plans/PLAN.md`](docs/plans/PLAN.md) | Human plan: problem, phases, risks |
 | [`docs/design/ARCHITECTURE.md`](docs/design/ARCHITECTURE.md) | High-level + low-level design |
 | [`docs/design/DESIGN_LANGUAGE.md`](docs/design/DESIGN_LANGUAGE.md) | Product/UX language |
 | [`DECISIONS.md`](DECISIONS.md) | Decision log with rationale (D-001…) |

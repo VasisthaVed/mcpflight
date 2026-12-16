@@ -1,4 +1,4 @@
-<!-- One task per PR. Link the task id from docs/plans/PLAN.md. -->
+<!-- One logical change per PR. -->
 
 ## Summary
 
@@ -11,7 +11,7 @@
 
 ## Verification evidence (required)
 
-<!-- Paste real output, not a paraphrase. See docs/engineering/CODING_TRAIL.md. -->
+<!-- Paste real output, not a paraphrase. -->
 
 ```
 $ cargo test --features dev-fixture
@@ -28,7 +28,7 @@ exit code: <0>
 
 - [ ] One logical change; tree is green
 - [ ] Tests added/updated for new behavior
-- [ ] Docs updated (`DECISIONS.md` if a decision was made, `docs/FIX_STATUS.yaml` status + evidence)
+- [ ] Docs updated (`DECISIONS.md` if a decision was made, README/guides if behavior changed)
 - [ ] No secrets, credentials, or captured traffic in the diff
 - [ ] Nothing writes to stdout outside the protocol path (`wrap` mode)
 - [ ] Rollback: <how to revert safely>

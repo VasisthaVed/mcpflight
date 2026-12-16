@@ -3,13 +3,13 @@
 Thanks for stopping by. This project is maintained in the open with a strict paper trail,
 so the trail matters as much as the code. The short version:
 
-1. Read `docs/engineering/CODING_TRAIL.md` (rules) and skim `DECISIONS.md` (settled decisions).
-2. Pick a task from `docs/plans/PLAN.md`; status lives in `docs/FIX_STATUS.yaml`.
+1. Read `DECISIONS.md` (settled decisions) and skim the issue you are picking up.
+2. Pick a task from the issue tracker.
 3. Implement exactly that task, with tests and docs in the same change.
 4. Prove it: paste real command output in your PR (template enforces this).
 5. One logical change per commit, Conventional Commits (`type(scope): summary`).
 
-Full protocol: `docs/engineering/CODING_TRAIL.md`.
+Full protocol: evidence in the PR template.
 
 ## Setup
 
@@ -39,7 +39,7 @@ CI runs fmt, clippy `-D warnings`, tests on Linux/macOS/Windows, and cargo-deny
   are counted and surfaced, never silently stalled on.
 - **Redacted by default.** Captured payloads may contain secrets; redaction runs before
   anything touches disk, and session stores are user-owned local files.
-- **Evidence over claims.** "Done" means code + tests + pasted output. See CODING_TRAIL.
+- **Evidence over claims.** "Done" means code + tests + pasted output.
 - **Docs travel with code.** A decision without a `DECISIONS.md` entry did not happen.
 
 ## Reporting bugs

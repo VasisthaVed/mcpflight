@@ -61,8 +61,7 @@ Status: `PROPOSED | ACCEPTED | SUPERSEDED`
 - **Status**: ACCEPTED
 - **Decision**: `CONTRIBUTING.md` (rules), `DECISIONS.md` (this log), `docs/research/`
   (topic research), `docs/references/` (sources), `docs/design/` (design language +
-  diagrams), `docs/plans/` (`PLAN.md`),
-  `docs/FIX_STATUS.yaml` (machine-readable status ledger).
+  diagrams).
 - **Consequences**: All contributors must keep these files current (see `CONTRIBUTING.md`).
 
 ## D-006 - Capture path: byte-faithful relay, not typed proxy
@@ -107,7 +106,7 @@ Status: `PROPOSED | ACCEPTED | SUPERSEDED`
 - **Consequences**: Works with old and new peers; no assumption of `initialize` handshake.
 
 ## D-012 - Status ledger lives at docs/FIX_STATUS.yaml
-- **Status**: ACCEPTED
+- **Status**: SUPERSEDED (2026-12-16: the ledger was retired with the process docs; this log is the rationale record)
 - **Context**: Research recommends a single status source; user convention (from their
   other projects) is a FIX_STATUS ledger.
 - **Decision**: Keep it in `docs/` to keep the repo root clean; CONTRIBUTING.md points to it.
