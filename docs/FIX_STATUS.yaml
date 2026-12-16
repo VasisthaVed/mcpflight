@@ -58,7 +58,7 @@ items:
 
   # ---- Phase 6: Launch ----
   P6-1: { phase: 6, title: "Docs complete (Diataxis)", status: TESTED, evidence: "guides/getting-started.md + explanation/{detector-eval,threat-model}.md + reference in code docs; Diataxis folders populated" }
-  P6-2: { phase: 6, title: "cargo-dist release + v0.1.0 publish", status: PROPOSED, evidence: null }
+  P6-2: { phase: 6, title: "cargo-dist release + v0.1.0 publish", status: IMPLEMENTED, evidence: "2026-12-16: release workflow cleaned (single mcpflight binary, binstall metadata) and tag v0.1.0 pushed -> GitHub Release binaries. cargo package verifies in isolation; cargo install --path . installs exactly one binary (mcpflight 0.1.0). crates.io publish BLOCKED: account email not verified (crates.io/settings/profile) - retry with the one-time token once verified." }
   P6-3: { phase: 6, title: "Launch kit (HN, r/mcp, awesome list, X)", status: TESTED, evidence: "checklist written docs/guides/launch.md; execution blocked on GitHub org + demo GIF (P2-5)" }
   P6-4: { phase: 6, title: "Security policy + threat model", status: TESTED, evidence: "SECURITY.md + docs/explanation/threat-model.md (T1-T9 with mitigations)" }
 
