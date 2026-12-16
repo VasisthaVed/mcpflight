@@ -78,11 +78,13 @@ pub fn detect_configs() -> Vec<PathBuf> {
 }
 
 /// True when `command` is the mcpflight binary (optionally with `.exe`).
+///
+/// Splits on both separators: a Windows path must classify the same way when
+/// the code runs on Linux or macOS (CI builds every target).
 fn is_mcpflight_command(command: &str) -> bool {
-    Path::new(command)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .is_some_and(|stem| stem.eq_ignore_ascii_case("mcpflight"))
+    let base = command.rsplit(['/', '\\']).next().unwrap_or(command);
+    let stem = base.strip_suffix(".exe").unwrap_or(base);
+    stem.eq_ignore_ascii_case("mcpflight")
 }
 
 /// Classify one `mcpServers` entry.
