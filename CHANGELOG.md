@@ -6,12 +6,34 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-16
+
 ### Added
 
 - Store schema versioning (`PRAGMA user_version`): every session file now
   records its schema version, older files are stamped on writer open, and a
   file from a newer schema is refused with a clear message instead of being
   misread (D-034).
+
+### Fixed
+
+- Recorder: a failed batch now rolls back its in-memory state (seq, pairing
+  maps, manifest hash) together with the SQL transaction, and its frames are
+  counted in the persisted dropped counter instead of vanishing after a log
+  line (F-16).
+- `wrap` no longer hangs when the server exits but a grandchild keeps its
+  stdout pipe open: the process tree is always reaped before the stdout pump
+  is joined (F-17).
+- Live verify: spawns under a process tree, tolerates non-UTF-8 server output
+  without disconnecting, and a dead server is an error verdict - never a
+  clean "checked=0" pass (F-18).
+- OTLP export enforces the documented loopback-only policy; remote or
+  hostname endpoints are refused with guidance to the JSON export (F-19).
+
+## [0.1.0] - 2026-12-16
+
+### Added
+
 - Manifest hashes are now HMACs under a per-install key over the *unredacted*
   canonical form: a `tools/list` change confined to a redacted field still trips
   drift detection, while the stored hash stays unattackable. Context tax is
@@ -48,7 +70,7 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   oversized-payload and error-storm tripwires (`mcpflight audit`),
   plus the detector evaluation protocol (`docs/explanation/detector-eval.md`).
 - **P6 prep**: tag-driven release workflow (Linux/Windows/macOS binaries), getting-started
-  guide, threat model, launch checklist. Publishing pending GitHub/crates.io accounts.
+  guide, threat model, launch checklist. Published on crates.io and GitHub Releases.
 - Research-backed design set: market/industry/engineering/papers/paper-trail studies,
   architecture (HLD+LLD), design language, human + agent plans, decision log (D-001..D-026).
 

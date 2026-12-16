@@ -1,6 +1,6 @@
 [package]
 name = "mcpflight"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.89"
 description = "Observability for MCP: capture, measure, and replay Model Context Protocol traffic between AI agents and their tools"
