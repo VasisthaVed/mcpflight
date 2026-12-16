@@ -103,6 +103,25 @@ fn handle(request: &Value) -> Option<Value> {
 }
 
 fn main() {
+    // F-17 fixture modes: `--hold-pipe` keeps this process alive with stdout
+    // inherited (so the pipe stays open); the parent spawns it when
+    // FAKE_SERVER_HOLD_PIPE=1, mimicking a server whose helper outlives it.
+    if std::env::args().any(|a| a == "--hold-pipe") {
+        std::thread::sleep(std::time::Duration::from_secs(120));
+        return;
+    }
+    if std::env::var_os("FAKE_SERVER_HOLD_PIPE").is_some() {
+        let exe = std::env::current_exe().expect("current exe");
+        // Intentionally never waited on: the holder must outlive this process
+        // (that is the F-17 scenario), so zombie-process lint is expected.
+        #[allow(clippy::zombie_processes)]
+        let _holder = std::process::Command::new(exe)
+            .arg("--hold-pipe")
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .expect("spawn pipe holder");
+    }
     eprintln!("fake-server: ready on stdio");
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();

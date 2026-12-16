@@ -219,3 +219,60 @@ fn wrap_exits_when_server_dies_with_stdin_still_open() {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn wrap_exits_when_grandchild_holds_stdout_pipe() {
+    // F-17: fake-server spawns a `--hold-pipe` grandchild that inherits its
+    // stdout and sleeps. When the client closes stdin, fake-server exits but
+    // the grandchild keeps wrap's server->client pump from seeing EOF.
+    // wrap must terminate the whole tree and exit (previously: hang forever).
+    let home = unique_home("pipe-holder");
+    let mcpflight = env!("CARGO_BIN_EXE_mcpflight");
+    let fake = env!("CARGO_BIN_EXE_fake-server");
+
+    let mut child = Command::new(mcpflight)
+        .env("MCPFLIGHT_HOME", &home)
+        .env("FAKE_SERVER_HOLD_PIPE", "1")
+        .args(["wrap", "--server-name", "holder", "--", fake])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mcpflight wrap");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{}}}}"#
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(
+        line.contains("\"tools\""),
+        "expected a tools/list reply: {line}"
+    );
+
+    // Client EOF -> fake-server exits; the grandchild still holds the pipe.
+    drop(stdin);
+    let status = wait_exit(&mut child, 10);
+    assert!(status.success(), "wrap exit: {status}");
+
+    // The recording must still be finished, not left running.
+    let out = Command::new(mcpflight)
+        .env("MCPFLIGHT_HOME", &home)
+        .args(["sessions", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("\"ended\": true"),
+        "session must be finished after tree cleanup: {stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}

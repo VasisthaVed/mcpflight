@@ -574,9 +574,18 @@ pub fn wrap(opts: &WrapOptions, command: &[String]) -> Result<i32> {
         // Whole process tree: a server that spawned helpers must not leave
         // them running after wrap exits (F-08).
         status = Some(tree.terminate(&mut child)?);
+    } else {
+        // The child already exited, but helpers it spawned may still hold
+        // its stdout pipe open; without tree cleanup the s2c join below
+        // blocks forever waiting for an EOF that never comes (F-17).
+        // terminate() on an exited child returns the cached status and
+        // reaps the rest of the tree.
+        if let Err(e) = tree.terminate(&mut child) {
+            eprintln!("mcpflight wrap: tree cleanup after child exit failed: {e}");
+        }
     }
 
-    // The server is gone, so its stdout pump reaches EOF.
+    // The server (and its tree) is gone, so its stdout pump reaches EOF.
     let _ = s2c.join();
     // Join the stdin pump only when it already finished (normal EOF). On an
     // interrupt, or when the server died with stdin still open, it may block
