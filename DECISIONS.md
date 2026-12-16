@@ -482,10 +482,11 @@ Status: `PROPOSED | ACCEPTED | SUPERSEDED`
 - **Context**: The first public run failed two jobs and the failure detail was
   unreadable: job logs need repository admin rights, so only the one-line
   annotation ("Process completed with exit code 1") was available. A red check
-  nobody can explain is worse than no check. The Windows job also ran under the
-  default PowerShell wrapper, which reports the shell's status rather than
-  cargo's 101 and can fail on native stderr, and `actions/checkout@v4` produced
-  Node-20 deprecation annotations on every job.
+  nobody can explain is worse than no check. The Windows job ran under the
+  default PowerShell wrapper, and the reported status was **1**, which is not a
+  cargo test-failure code (cargo returns 101), so the step did not simply report
+  a failing test. `actions/checkout@v4` also produced Node-20 deprecation
+  annotations on every job.
 - **Options**:
   1. Ask for a repository-scoped token to download logs each time.
   2. Have CI publish its own failure evidence: annotations (public check-run
@@ -503,3 +504,10 @@ Status: `PROPOSED | ACCEPTED | SUPERSEDED`
   feed; no token is needed to triage. Annotations are capped (10 errors per
   step), so the report step deliberately shows only the decisive lines.
   `--locked` means a stale `Cargo.lock` fails CI instead of silently updating.
+  Result: run 49733251329 on 31b895b is green on all six jobs (Format 9 s,
+  Clippy 47 s, Test ubuntu 72 s / macos 117 s / windows 126 s, cargo-deny 25 s).
+  The Windows command now exits with cargo's own code, and the 99 s test step
+  shows the suite really ran. The original exit-1 cause was not reproducible
+  once the step stopped going through the PowerShell wrapper; it is recorded as
+  an instrumented unknown rather than a diagnosed bug - if it recurs, the
+  annotation will name the test instead of just the number.
