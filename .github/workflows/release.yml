@@ -1,8 +1,10 @@
 name: Release
 
-# Tag-driven binary release. crates.io publishing is a separate manual
-# step (`cargo publish`) once the account/token exists — see
-# docs/guides/launch.md.
+# Tag-driven binary release (`git tag v0.1.0 && git push origin v0.1.0`).
+# crates.io publishing is a separate manual step (`cargo publish`) - see
+# docs/guides/launch.md. Archives are `mcpflight-v<version>-<target>.tar.gz`
+# with the single `mcpflight` binary at the root, matching the
+# [package.metadata.binstall] templates in Cargo.toml.
 
 on:
   push:
@@ -26,10 +28,11 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Stage archive
@@ -38,14 +41,13 @@ jobs:
           mkdir -p dist
           if [ -f "target/${{ matrix.target }}/release/mcpflight.exe" ]; then
             cp "target/${{ matrix.target }}/release/mcpflight.exe" dist/
-            cp "target/${{ matrix.target }}/release/fake-server.exe" dist/ || true
           else
             cp "target/${{ matrix.target }}/release/mcpflight" dist/
-            cp "target/${{ matrix.target }}/release/fake-server" dist/ || true
           fi
+          cp LICENSE-APACHE LICENSE-MIT dist/
           cd dist
           archive="mcpflight-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz"
-          tar -czf "$archive" mcpflight* LICENSE-APACHE LICENSE-MIT 2>/dev/null || tar -czf "$archive" mcpflight*
+          tar -czf "$archive" *
           echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with:

@@ -10,6 +10,13 @@ repository = "https://github.com/VasisthaVed/mcpflight"
 keywords = ["mcp", "observability", "llm", "agents", "tracing"]
 categories = ["command-line-utilities"]
 
+# Prebuilt binaries for `cargo binstall`, matching the GitHub Release archives
+# produced by .github/workflows/release.yml.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/mcpflight-v{ version }-{ target }.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "{ bin }{ binary-ext }"
+
 [dependencies]
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
