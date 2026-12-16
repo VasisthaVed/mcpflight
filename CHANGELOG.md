@@ -28,6 +28,9 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   records its schema version, older files are stamped on writer open, and a
   file from a newer schema is refused with a clear message instead of being
   misread (D-034).
+- `mcpflight query <session> --sql "..."`: read-only SQL escape hatch over a
+  session store (store opened read-only, writes refused by SQLite itself;
+  `--limit`, `--table`) (P2-11).
 
 ### Fixed
 

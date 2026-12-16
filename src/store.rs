@@ -338,6 +338,43 @@ impl Store {
         Ok(hash)
     }
 
+    /// Run a read-only SQL query (the `mcpflight query` escape hatch, P2-11).
+    ///
+    /// The store must have been opened read-only (`open_existing`); SQLite
+    /// itself then refuses writes. Returns column names and up to `limit`
+    /// rows as JSON values (blobs decode lossily).
+    pub fn run_query(
+        &self,
+        sql: &str,
+        limit: usize,
+    ) -> Result<(Vec<String>, Vec<Vec<serde_json::Value>>)> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let columns: Vec<String> = stmt.column_names().map(str::to_string).collect();
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            if out.len() >= limit {
+                break;
+            }
+            let mut values = Vec::with_capacity(columns.len());
+            for i in 0..columns.len() {
+                let v: rusqlite::types::Value = row.get(i)?;
+                values.push(match v {
+                    rusqlite::types::Value::Null => serde_json::Value::Null,
+                    rusqlite::types::Value::Integer(n) => serde_json::json!(n),
+                    rusqlite::types::Value::Real(f) => serde_json::Number::from_f64(f)
+                        .map_or(serde_json::Value::Null, serde_json::Value::Number),
+                    rusqlite::types::Value::Text(s) => serde_json::Value::String(s),
+                    rusqlite::types::Value::Blob(b) => {
+                        serde_json::Value::String(String::from_utf8_lossy(&b).into_owned())
+                    }
+                });
+            }
+            out.push(values);
+        }
+        Ok((columns, out))
+    }
+
     /// All session rows in this file (normally exactly one).
     pub fn list_sessions(&self) -> Result<Vec<SessionRow>> {
         let sql = format!(
@@ -929,6 +966,50 @@ mod tests {
             ),
         }
 
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn run_query_reads_and_refuses_writes_on_read_only_store() {
+        let dir = std::env::temp_dir().join(format!("mcpflight-test-{}-query", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("q.db");
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        {
+            let store = Store::open(&path).unwrap();
+            let sid = store
+                .create_session("q-1", "echo", "fake", "stdio", 1000)
+                .unwrap();
+            let frame = Frame::parse(
+                Direction::ClientToServer,
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            )
+            .unwrap();
+            store
+                .insert_frame(sid, 0, 1100, &frame, &frame.raw)
+                .unwrap();
+        }
+
+        let reader = Store::open_existing(&path).unwrap();
+        let (columns, rows) = reader
+            .run_query(
+                "SELECT method, COUNT(*) AS n FROM frames GROUP BY method",
+                10,
+            )
+            .unwrap();
+        assert_eq!(columns, vec!["method", "n"]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0], serde_json::json!("tools/list"));
+        assert_eq!(rows[0][1], serde_json::json!(1));
+
+        // The read-only connection refuses writes at the SQLite level.
+        assert!(reader.run_query("DELETE FROM frames", 10).is_err());
+
+        drop(reader);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }

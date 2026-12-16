@@ -134,6 +134,20 @@ enum Commands {
         #[arg(long, default_value = "http://127.0.0.1:4318")]
         endpoint: String,
     },
+    /// Run a read-only SQL query against one session store.
+    Query {
+        /// Session to query (uid or unique prefix).
+        session: String,
+        /// SQL to run (SELECT expected; the store is opened read-only).
+        #[arg(long)]
+        sql: String,
+        /// Maximum rows returned.
+        #[arg(long, default_value_t = 1000)]
+        limit: usize,
+        /// Human table output instead of JSON.
+        #[arg(long)]
+        table: bool,
+    },
     /// List recorded sessions.
     Sessions {
         /// Machine-readable JSON output.
@@ -406,6 +420,61 @@ fn cmd_prune(older_than: Option<&str>, max_size: Option<&str>, dry_run: bool) ->
         }
     );
     Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_query(session: &str, sql: &str, limit: usize, table: bool) -> Result<ExitCode> {
+    let loaded = load_one(session)?;
+    let store = mcpflight::store::Store::open_existing(&loaded.path)?;
+    let (columns, rows) = store.run_query(sql, limit)?;
+    if table {
+        let widths: Vec<usize> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                rows.iter()
+                    .map(|r| display_value(&r[i]).len())
+                    .max()
+                    .unwrap_or(0)
+                    .max(c.len())
+            })
+            .collect();
+        let line = |cells: &[String]| {
+            cells
+                .iter()
+                .zip(&widths)
+                .map(|(c, w)| format!("{c:<width$}", width = w))
+                .collect::<Vec<_>>()
+                .join("  ")
+        };
+        println!("{}", line(&columns));
+        for row in &rows {
+            println!(
+                "{}",
+                line(&row.iter().map(display_value).collect::<Vec<_>>())
+            );
+        }
+    } else {
+        let objects: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|r| {
+                let mut obj = serde_json::Map::new();
+                for (i, c) in columns.iter().enumerate() {
+                    obj.insert(c.clone(), r[i].clone());
+                }
+                serde_json::Value::Object(obj)
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&objects)?);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn display_value(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
 }
 
 fn cmd_export(
@@ -704,6 +773,12 @@ fn main() -> ExitCode {
             endpoint,
         } => cmd_export(session, format, out, endpoint),
         Commands::Sessions { json } => cmd_sessions(*json),
+        Commands::Query {
+            session,
+            sql,
+            limit,
+            table,
+        } => cmd_query(session, sql, *limit, *table),
         Commands::Prune {
             older_than,
             max_size,

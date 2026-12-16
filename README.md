@@ -67,6 +67,7 @@ with a terminal-native UI. It never sends your prompts or tool results anywhere.
 | `mcpflight verify --live <session> -- <server command>` | Opt-in live re-fire to detect stale recordings (gated; re-executes calls) |
 | `mcpflight export <session>` | Portable JSONL traces |
 | `mcpflight sessions` | List recorded sessions (with total disk usage) |
+| `mcpflight query <session> --sql "SELECT ..."` | Read-only SQL escape hatch over one session store (JSON default, `--table` for humans) |
 | `mcpflight prune [--older-than 30d] [--max-size 500MB]` | Delete old session stores; active captures are never deleted |
 | `mcpflight completions <shell>` / `mcpflight man` | Print shell completions / the man page (also staged in release archives) |
 | `mcpflight doctor` | Check version, home paths, and storage writability |
