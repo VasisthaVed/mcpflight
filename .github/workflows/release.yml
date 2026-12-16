@@ -5,6 +5,11 @@ name: Release
 # docs/guides/launch.md. Archives are `mcpflight-v<version>-<target>.tar.gz`
 # with the single `mcpflight` binary at the root, matching the
 # [package.metadata.binstall] templates in Cargo.toml.
+#
+# Gates (P0-9): the tag must equal the Cargo.toml version (a mismatch breaks
+# the binstall URL template), the test suite must pass on the tagged tree,
+# every artifact is smoke-executed, checksums are published, and artifacts
+# carry GitHub build-provenance attestations.
 
 on:
   push:
@@ -14,8 +19,29 @@ permissions:
   contents: write
 
 jobs:
+  gate:
+    name: Gate (tag == version, tests pass)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Tag must match Cargo.toml version
+        shell: bash
+        run: |
+          pkg_version=$(grep -oP '^version = "\K[^"]+' Cargo.toml | head -n1)
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [ "$pkg_version" != "$tag_version" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${pkg_version} - bump the version or fix the tag"
+            exit 1
+          fi
+          echo "Tag and package version agree: ${pkg_version}"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run the test suite on the tagged tree
+        run: cargo test --all-targets --features dev-fixture --locked
+
   build:
     name: Build ${{ matrix.target }}
+    needs: gate
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -49,20 +75,50 @@ jobs:
           archive="mcpflight-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz"
           tar -czf "$archive" *
           echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+      - name: Smoke-execute the staged binary
+        shell: bash
+        run: |
+          bin=$(ls dist/mcpflight*)
+          out=$("$bin" --version)
+          echo "$out"
+          case "$out" in
+            "mcpflight ${GITHUB_REF_NAME#v}") ;;
+            *) echo "::error::binary reports '$out', expected 'mcpflight ${GITHUB_REF_NAME#v}'"; exit 1 ;;
+          esac
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
           path: dist/*.tar.gz
 
+  attest:
+    name: Attest build provenance
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "*.tar.gz"
+
   publish:
     name: GitHub Release
-    needs: build
+    needs: [build, attest]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
+      - name: Generate checksums
+        shell: bash
+        run: sha256sum *.tar.gz > checksums-sha256.txt && cat checksums-sha256.txt
       - uses: softprops/action-gh-release@v2
         with:
-          files: "*.tar.gz"
+          files: |
+            *.tar.gz
+            checksums-sha256.txt
           generate_release_notes: true
