@@ -8,6 +8,9 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `init` grows up: VS Code `servers` JSON and Codex TOML
+  (`[mcp_servers.*]`, formatting-preserving via toml_edit) join the
+  `mcpServers` shapes (P1-10, D-036).
 - Per-tool stats (P2-8): `stats` text and JSON now break down calls, paired
   errors, p50/p95/p99 latency and payload bytes per tool, plus a context-tax
   growth line across manifest snapshots.

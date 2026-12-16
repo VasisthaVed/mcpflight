@@ -462,8 +462,7 @@ Status: `PROPOSED | ACCEPTED | SUPERSEDED`
   `--dry-run`. The shim is the absolute path of the running binary, because GUI
   hosts do not share the user's shell PATH.
 - **Consequences**: Codex TOML and VS Code settings-style configs are out of v0
-  scope (reported, not edited); remote servers are reported, not wrapped (D-010).
-  The rewrite re-serializes with sorted keys, so the backup is the only verbatim
+  scope (reported, not edited); remote servers are reported, not wrapped (D-010).  The rewrite re-serializes with sorted keys, so the backup is the only verbatim
   copy of the original - documented in the module. Canonical analysis JSON sorts
   keys explicitly (`canonical_json`), independent of serde_json's map order.
 
@@ -664,3 +663,16 @@ Status: `PROPOSED | ACCEPTED | SUPERSEDED`
   skipped). Clipboard copy needs a terminal that understands OSC 52 (most do,
   including over SSH); there is no fallback. The interactive loop itself remains
   manual-only coverage - the pure formatting/filter/pairing logic is unit-tested.
+## D-036 - `init` grows VS Code and Codex shapes (extends D-031)
+- **Status**: ACCEPTED
+- **Date**: 2026-12-16
+- **Context**: D-031 scoped `init` to `mcpServers` JSON. Setup pain data
+  (2026-12-16 research) ranks host config sprawl first: hosts use
+  `mcpServers`, `servers` (VS Code), and TOML `[mcp_servers]` (Codex).
+- **Decision**: `init` also edits VS Code `servers` JSON (same machinery,
+  key detected) and Codex TOML via `toml_edit`, which round-trips formatting
+  and comments. Detection gains the VS Code user `mcp.json` and
+  `~/.codex/config.toml`. The backup/confirm/dry-run contract is unchanged.
+- **Consequences**: JSON rewrites still re-serialize (backup is the verbatim
+  original); TOML does not. Non-string Codex args are left alone rather than
+  guessed at.

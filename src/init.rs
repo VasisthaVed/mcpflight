@@ -1,11 +1,13 @@
 //! `mcpflight init`: put the wrap shim in front of every stdio server in the
 //! host's MCP config files.
 //!
-//! Only JSON configs with a top-level `mcpServers` object are edited (Claude
-//! Code, Claude Desktop, Cursor). Every write is preceded by a timestamped
-//! backup next to the original - the rewrite re-serializes the document with
-//! sorted keys, so the backup is the verbatim original - and `--dry-run`
-//! reports the plan without touching a byte.
+//! Supported shapes: JSON with a top-level `mcpServers` object (Claude Code,
+//! Claude Desktop, Cursor), JSON with `servers` (VS Code), and Codex TOML
+//! (`[mcp_servers.<name>]` tables, edited with toml_edit so formatting and
+//! comments survive). Every write is preceded by a timestamped backup next
+//! to the original - the JSON rewrite re-serializes the document with sorted
+//! keys, so the backup is the verbatim original - and `--dry-run` reports
+//! the plan without touching a byte.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -64,6 +66,33 @@ pub fn detect_configs() -> Vec<PathBuf> {
     if let Some(home) = home() {
         out.push(home.join(".claude.json")); // Claude Code (user scope)
         out.push(home.join(".cursor").join("mcp.json")); // Cursor
+        out.push(home.join(".codex").join("config.toml")); // Codex (TOML)
+        // VS Code user mcp.json (top-level "servers" shape).
+        match std::env::consts::OS {
+            "windows" => {
+                if let Some(appdata) = std::env::var_os("APPDATA") {
+                    out.push(
+                        PathBuf::from(&appdata)
+                            .join("Code")
+                            .join("User")
+                            .join("mcp.json"),
+                    );
+                }
+            }
+            "macos" => out.push(
+                home.join("Library")
+                    .join("Application Support")
+                    .join("Code")
+                    .join("User")
+                    .join("mcp.json"),
+            ),
+            _ => out.push(
+                home.join(".config")
+                    .join("Code")
+                    .join("User")
+                    .join("mcp.json"),
+            ),
+        }
         if let Some(appdata) = std::env::var_os("APPDATA") {
             // Claude Desktop
             out.push(
@@ -102,7 +131,12 @@ pub fn classify(entry: &Value) -> Action {
 
 /// Plan for every server in a config document, in file order.
 pub fn plan_servers(doc: &Value) -> Vec<(String, Action)> {
-    doc.get("mcpServers")
+    plan_servers_keyed(doc, "mcpServers")
+}
+
+/// Plan for the servers under one top-level key (`mcpServers` or `servers`).
+pub fn plan_servers_keyed(doc: &Value, key: &str) -> Vec<(String, Action)> {
+    doc.get(key)
         .and_then(Value::as_object)
         .map(|servers| {
             servers
@@ -186,80 +220,224 @@ pub fn run_init_with_shim(
     shim: &str,
 ) -> Result<Vec<InitReport>> {
     let mut reports = Vec::new();
-
     for path in paths {
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            eprintln!(
-                "mcpflight init: {}: not a JSON config (only mcpServers JSON is supported)",
-                path.display()
-            );
-            continue;
-        }
-        let raw = std::fs::read_to_string(path)?;
-        let mut doc: Value = serde_json::from_str(&raw)
-            .map_err(|e| format!("{}: not valid JSON: {e}", path.display()))?;
-
-        let plan = plan_servers(&doc);
-        let mut report = InitReport {
-            path: path.clone(),
-            wrapped: Vec::new(),
-            skipped: Vec::new(),
-            backup: None,
-        };
-        for (name, action) in plan {
-            match action {
-                Action::Wrap => report.wrapped.push(name),
-                _ => report.skipped.push((name, action)),
-            }
-        }
-
-        if report.wrapped.is_empty() {
-            reports.push(report);
-            continue;
-        }
-        if dry_run {
-            print_plan(&report);
-            reports.push(report);
-            continue;
-        }
-        if !yes {
-            print_plan(&report);
-            eprint!("apply? [y/N] ");
-            std::io::stderr().flush()?;
-            let mut answer = String::new();
-            std::io::stdin().read_line(&mut answer)?;
-            let answer = answer.trim().to_lowercase();
-            if answer != "y" && answer != "yes" {
+        let ext = path.extension().and_then(|e| e.to_str());
+        let report = match ext {
+            Some("json") => init_json(path, shim, dry_run, yes)?,
+            Some("toml") => init_toml(path, shim, dry_run, yes)?,
+            _ => {
                 eprintln!(
-                    "skipped {} (pass --yes to apply non-interactively)",
+                    "mcpflight init: {}: unsupported config format (JSON mcpServers/servers and Codex TOML are supported)",
                     path.display()
                 );
-                reports.push(report);
                 continue;
             }
-        }
-
-        let backup = backup_path(path);
-        std::fs::copy(path, &backup)?;
-        let Some(servers) = doc.get_mut("mcpServers").and_then(Value::as_object_mut) else {
-            continue;
         };
-        let mut wrapped = Vec::new();
-        for name in &report.wrapped {
-            if let Some(entry) = servers.get_mut(name)
-                && wrap_entry(name, entry, shim)
-            {
-                wrapped.push(name.clone());
-            }
-        }
-        let mut text = serde_json::to_string_pretty(&doc)?;
-        text.push('\n');
-        std::fs::write(path, text)?;
-        report.wrapped = wrapped;
-        report.backup = Some(backup);
         reports.push(report);
     }
     Ok(reports)
+}
+
+/// Shared dry-run/confirm gate: true when the edit may be applied now.
+fn approved(report: &InitReport, dry_run: bool, yes: bool) -> Result<bool> {
+    if report.wrapped.is_empty() {
+        return Ok(false);
+    }
+    if dry_run {
+        print_plan(report);
+        return Ok(true);
+    }
+    if yes {
+        Ok(true)
+    } else {
+        print_plan(report);
+        eprint!("apply? [y/N] ");
+        std::io::stderr().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        let answer = answer.trim().to_lowercase();
+        if answer == "y" || answer == "yes" {
+            Ok(true)
+        } else {
+            eprintln!(
+                "skipped {} (pass --yes to apply non-interactively)",
+                report.path.display()
+            );
+            Ok(false)
+        }
+    }
+}
+
+/// Which top-level key holds servers in a JSON config: Claude/Cursor use
+/// `mcpServers`, VS Code uses `servers`.
+fn servers_key(doc: &Value) -> Option<&'static str> {
+    if doc.get("mcpServers").is_some_and(Value::is_object) {
+        Some("mcpServers")
+    } else if doc.get("servers").is_some_and(Value::is_object) {
+        Some("servers")
+    } else {
+        None
+    }
+}
+
+fn init_json(path: &Path, shim: &str, dry_run: bool, yes: bool) -> Result<InitReport> {
+    let raw = std::fs::read_to_string(path)?;
+    let mut doc: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("{}: not valid JSON: {e}", path.display()))?;
+
+    let mut report = InitReport {
+        path: path.to_path_buf(),
+        wrapped: Vec::new(),
+        skipped: Vec::new(),
+        backup: None,
+    };
+    let Some(key) = servers_key(&doc) else {
+        eprintln!(
+            "mcpflight init: {}: no mcpServers/servers object found",
+            path.display()
+        );
+        return Ok(report);
+    };
+    let plan = plan_servers_keyed(&doc, key);
+    for (name, action) in plan {
+        match action {
+            Action::Wrap => report.wrapped.push(name),
+            _ => report.skipped.push((name, action)),
+        }
+    }
+    if !approved(&report, dry_run, yes)? || dry_run {
+        return Ok(report);
+    }
+
+    let backup = backup_path(path);
+    std::fs::copy(path, &backup)?;
+    let Some(servers) = doc.get_mut(key).and_then(Value::as_object_mut) else {
+        return Ok(report);
+    };
+    let mut wrapped = Vec::new();
+    for name in &report.wrapped {
+        if let Some(entry) = servers.get_mut(name)
+            && wrap_entry(name, entry, shim)
+        {
+            wrapped.push(name.clone());
+        }
+    }
+    let mut text = serde_json::to_string_pretty(&doc)?;
+    text.push('\n');
+    std::fs::write(path, text)?;
+    report.wrapped = wrapped;
+    report.backup = Some(backup);
+    Ok(report)
+}
+
+/// Classify one Codex `[mcp_servers.<name>]` table.
+fn toml_classify(table: &dyn toml_edit::TableLike) -> Action {
+    match table.get("command").and_then(toml_edit::Item::as_str) {
+        Some(cmd) if is_mcpflight_command(cmd) => Action::AlreadyWrapped,
+        Some(_) => Action::Wrap,
+        None if table.get("url").is_some() => Action::Remote,
+        None => Action::Malformed,
+    }
+}
+
+/// Plan for every server in a Codex TOML document.
+pub fn toml_plan(doc: &toml_edit::DocumentMut) -> Vec<(String, Action)> {
+    let Some(servers) = doc.get("mcp_servers").and_then(|i| i.as_table_like()) else {
+        return Vec::new();
+    };
+    servers
+        .iter()
+        .filter_map(|(name, item)| {
+            item.as_table_like()
+                .map(|table| (name.to_string(), toml_classify(table)))
+        })
+        .collect()
+}
+
+/// Rewrite one Codex server table through the shim (formatting preserved by
+/// toml_edit round-tripping); false when not a wrappable stdio entry.
+pub fn toml_wrap_entry(doc: &mut toml_edit::DocumentMut, name: &str, shim: &str) -> bool {
+    let Some(servers) = doc
+        .get_mut("mcp_servers")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    else {
+        return false;
+    };
+    let Some(table) = servers
+        .get_mut(name)
+        .and_then(toml_edit::Item::as_table_like_mut)
+    else {
+        return false;
+    };
+    if toml_classify(table) != Action::Wrap {
+        return false;
+    }
+    let Some(old_command) = table
+        .get("command")
+        .and_then(toml_edit::Item::as_str)
+        .map(str::to_string)
+    else {
+        return false;
+    };
+    // Only string args can be forwarded verbatim; anything else is left alone.
+    let mut old_args: Vec<String> = Vec::new();
+    if let Some(args_item) = table.get("args") {
+        let Some(arr) = args_item.as_array() else {
+            return false;
+        };
+        for v in arr.iter() {
+            match v.as_str() {
+                Some(s) => old_args.push(s.to_string()),
+                None => return false,
+            }
+        }
+    }
+    let mut new_args = toml_edit::Array::new();
+    for a in ["wrap", "--server-name", name, "--", old_command.as_str()] {
+        new_args.push(a);
+    }
+    for a in &old_args {
+        new_args.push(a.as_str());
+    }
+    table.insert("command", toml_edit::value(shim));
+    table.insert("args", toml_edit::Item::Value(new_args.into()));
+    true
+}
+
+fn init_toml(path: &Path, shim: &str, dry_run: bool, yes: bool) -> Result<InitReport> {
+    let raw = std::fs::read_to_string(path)?;
+    let mut doc: toml_edit::DocumentMut = raw
+        .parse()
+        .map_err(|e| format!("{}: not valid TOML: {e}", path.display()))?;
+
+    let mut report = InitReport {
+        path: path.to_path_buf(),
+        wrapped: Vec::new(),
+        skipped: Vec::new(),
+        backup: None,
+    };
+    for (name, action) in toml_plan(&doc) {
+        match action {
+            Action::Wrap => report.wrapped.push(name),
+            _ => report.skipped.push((name, action)),
+        }
+    }
+    if !approved(&report, dry_run, yes)? || dry_run {
+        return Ok(report);
+    }
+
+    let backup = backup_path(path);
+    std::fs::copy(path, &backup)?;
+    let mut wrapped = Vec::new();
+    for name in &report.wrapped {
+        if toml_wrap_entry(&mut doc, name, shim) {
+            wrapped.push(name.clone());
+        }
+    }
+    std::fs::write(path, doc.to_string())?;
+    report.wrapped = wrapped;
+    report.backup = Some(backup);
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -390,6 +568,77 @@ mod tests {
         );
 
         // Second run finds nothing to wrap and writes no new backup.
+        let again =
+            run_init_with_shim(std::slice::from_ref(&path), false, true, "mcpflight").unwrap();
+        assert!(again[0].wrapped.is_empty());
+        assert!(again[0].backup.is_none());
+    }
+
+    #[test]
+    fn wraps_vscode_servers_shape() {
+        let original = r#"{"servers":{"fs":{"type":"stdio","command":"npx","args":["-y","srv"]},"web":{"type":"http","url":"https://example.com"}}}"#;
+        let path = temp_config("vscode", original);
+        let reports =
+            run_init_with_shim(std::slice::from_ref(&path), false, true, "mcpflight").unwrap();
+        assert_eq!(reports[0].wrapped, vec!["fs"]);
+        let edited: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(edited["servers"]["fs"]["command"], json!("mcpflight"));
+        assert_eq!(
+            edited["servers"]["fs"]["type"],
+            json!("stdio"),
+            "other fields preserved"
+        );
+        assert_eq!(
+            edited["servers"]["fs"]["args"],
+            json!(["wrap", "--server-name", "fs", "--", "npx", "-y", "srv"])
+        );
+        assert_eq!(
+            edited["servers"]["web"]["url"],
+            json!("https://example.com")
+        );
+    }
+
+    #[test]
+    fn wraps_codex_toml_preserving_comments() {
+        let original = "\
+# my codex config\n\
+model = \"gpt-5\"\n\
+\n\
+[mcp_servers.filesystem]\n\
+command = \"npx\"\n\
+args = [\"-y\", \"@modelcontextprotocol/server-filesystem\"]\n\
+\n\
+[mcp_servers.remote]\n\
+url = \"https://example.com/mcp\"\n";
+        let dir =
+            std::env::temp_dir().join(format!("mcpflight-init-test-{}-toml", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, original).unwrap();
+
+        let reports =
+            run_init_with_shim(std::slice::from_ref(&path), false, true, "mcpflight").unwrap();
+        assert_eq!(reports[0].wrapped, vec!["filesystem"]);
+        assert!(reports[0].backup.is_some());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("# my codex config"),
+            "comments survive: {text}"
+        );
+        assert!(
+            text.contains("command = \"mcpflight\""),
+            "shim installed: {text}"
+        );
+        assert!(
+            text.contains("\"--server-name\", \"filesystem\""),
+            "wrap args present: {text}"
+        );
+        assert!(
+            text.contains("url = \"https://example.com/mcp\""),
+            "remote untouched"
+        );
+
+        // Idempotent second run.
         let again =
             run_init_with_shim(std::slice::from_ref(&path), false, true, "mcpflight").unwrap();
         assert!(again[0].wrapped.is_empty());
