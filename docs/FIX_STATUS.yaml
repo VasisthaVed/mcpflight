@@ -85,3 +85,14 @@ items:
   P3-5: { phase: 3, title: "Replay determinism v2: deterministic redaction placeholders + re-redact-before-match, declared volatile pointers, miss diagnostics", status: PROPOSED, evidence: "research 07 Q4" }
   P3-6: { phase: 3, title: "CI gates v2: p95/p99/error-rate, --min-samples, baseline diffing, --format json|junit|sarif, exit 3", status: PROPOSED, evidence: "research 07 Q6" }
   P3-7: { phase: 3, title: "Verify policy v2: allowlist AND readOnlyHint AND !destructiveHint, --only, tools/list drift mode", status: PROPOSED, evidence: "research 07 Q5" }
+
+  # ---- Council review 2026-12-16 (docs/plans/COUNCIL_PLAN.md) - PROPOSED, not approved ----
+  P0-7: { phase: 0, title: "Publish only the mcpflight binary (fake-server dev-only)", status: PROPOSED, evidence: "council A8; Cargo.toml declares both bins" }
+  F-15: { phase: 7, title: "Overclaim fixes: main.rs 'Live multi-session timeline' + getting-started wording until TUI tails", status: PROPOSED, evidence: "council A11; D-026 says static viewer" }
+  P2-9: { phase: 2, title: "Live TUI loop: follow-tail, Enter detail pane, y copy, ? help, error/tool filters", status: PROPOSED, evidence: "council A2 (2:1 on the 2-week question)" }
+  P1-8: { phase: 1, title: "mcpflight init: detect Claude Code/Cursor/Codex configs, wrap with backup + --dry-run", status: PROPOSED, evidence: "council A6" }
+  P2-10: { phase: 2, title: "Store lifecycle: sessions prune --older-than/--max-size, size line in sessions, retention docs", status: PROPOSED, evidence: "council A5" }
+  F-14: { phase: 7, title: "Redaction/analysis split: HMAC manifest hash over unredacted canonical, context-tax lower-bound label, deterministic replay placeholders", status: PROPOSED, evidence: "council A7; overlaps P3-5" }
+  P3-8: { phase: 3, title: "No-call drift mode for verify (tools/list diff, non-zero exit; replaces --live in v0.1)", status: PROPOSED, evidence: "council A4" }
+  P4-3: { phase: 4, title: "OTel collector round-trip proof (wrap -> SQLite -> OTLP -> collector -> Jaeger/Tempo) with published trace", status: PROPOSED, evidence: "council A12; P4-2 had no live smoke" }
+  P1-9: { phase: 1, title: "HTTP/Streamable transport capture (v0.2 flagship; revisit D-010)", status: PROPOSED, evidence: "council A10; 66% of registry servers have remote endpoints (PLAN §9)" }
