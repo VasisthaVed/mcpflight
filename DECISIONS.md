@@ -443,3 +443,63 @@ Status: `PROPOSED | ACCEPTED | SUPERSEDED`
   fleet 211; marginal sums 117/98 differ by design). Existing readers that look
   for "o200k_base" keep working. `benches/context_tax.rs` records the tokenizer
   cost (50 tools: o200k ~3.0 ms, cl100k ~4.7 ms).
+
+## D-028 - cargo-deny CI is current-config and allow-lists transitive licenses
+- **Status**: ACCEPTED
+- **Date**: 2026-12-16
+- **Context**: The first public CI run failed the cargo-deny job in under a
+  second. Two independent causes: (1) the workflow put the checks in the
+  action's `command` input instead of `command-arguments`, and (2) `deny.toml`
+  used `[advisories] vulnerability/unmaintained/unsound = "warn"` fields and
+  values that current cargo-deny (0.18.4+) removed or changed. The license
+  allow-list also only covered MIT/Apache-2.0, while five transitive crates are
+  under other OSI-approved permissive licenses.
+- **Options**:
+  1. Drop the license/advisory gate to make CI green.
+  2. Keep the gate on current config and allow the specific permissive
+     licenses globally.
+  3. Keep the gate and use per-crate `[[licenses.exceptions]]` for each of the
+     four crates.
+- **Decision**: (2) for the shared permissive licenses, because all five are
+  OSI-approved and none impose copyleft obligations: `Unicode-3.0`
+  (unicode-ident), `Apache-2.0 WITH LLVM-exception` (ar_archive_writer),
+  `Unicode-DFS-2016` (wezterm-bidi), `WTFPL` (terminfo), `Zlib` (foldhash).
+  Use current advisory config (`yanked`, `unmaintained = "workspace"`,
+  `unsound = "workspace"`); all vulnerability advisories remain hard errors.
+  Fix the action inputs to `command: check` + `command-arguments: licenses
+  advisories bans`. Set `licenses.unused-allowed-license = "allow"` because the
+  graph is platform-dependent: the Windows-only and Unix-only allowances are
+  never all present in one run (CI runs cargo-deny on Linux).
+- **Consequences**: CI now actually runs the license/advisory/bans checks. A new
+  dependency with any other license fails until it is reviewed and added here.
+  Keep this list minimal; do not widen it to blanket categories. Local
+  verification: `cargo deny check licenses advisories bans` ->
+  "advisories ok, bans ok, licenses ok" (exit 0, cargo-deny 0.22.3).
+
+## D-029 - CI must be diagnosable without job-log access
+- **Status**: ACCEPTED
+- **Date**: 2026-12-16
+- **Context**: The first public run failed two jobs and the failure detail was
+  unreadable: job logs need repository admin rights, so only the one-line
+  annotation ("Process completed with exit code 1") was available. A red check
+  nobody can explain is worse than no check. The Windows job also ran under the
+  default PowerShell wrapper, which reports the shell's status rather than
+  cargo's 101 and can fail on native stderr, and `actions/checkout@v4` produced
+  Node-20 deprecation annotations on every job.
+- **Options**:
+  1. Ask for a repository-scoped token to download logs each time.
+  2. Have CI publish its own failure evidence: annotations (public check-run
+     API) plus a job summary, and take cargo's exit code out of the shell's
+     hands by using `bash` with `pipefail` on all three runners.
+  3. Leave the workflow as is and debug by inspection only.
+- **Decision**: (2). The test step is `bash` on every OS (Git Bash on Windows)
+  with `set -o pipefail` and `tee` into `$RUNNER_TEMP/test-log.txt`; a
+  `if: failure()` step greps panics, failing test names, and compiler errors
+  into `::error::` annotations (deduped, truncated) and appends the tail to
+  `$GITHUB_STEP_SUMMARY`. Enable `RUST_BACKTRACE=1`, add `--locked` to clippy and
+  test, add `Swatinem/rust-cache@v2` to the compiling jobs, and move to
+  `actions/checkout@v5` (Node 24).
+- **Consequences**: A failing test now names itself in the public annotation
+  feed; no token is needed to triage. Annotations are capped (10 errors per
+  step), so the report step deliberately shows only the decisive lines.
+  `--locked` means a stale `Cargo.lock` fails CI instead of silently updating.

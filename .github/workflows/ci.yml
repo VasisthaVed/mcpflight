@@ -12,12 +12,16 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
 jobs:
   fmt:
     name: Format
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -27,29 +31,66 @@ jobs:
     name: Clippy (deny warnings)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - run: cargo clippy --all-targets -- -D warnings
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets --locked -- -D warnings
 
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
+      # One OS failing must not cancel the others: the matrix is the evidence.
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --all-targets
+      - uses: Swatinem/rust-cache@v2
+      # `bash` on every runner (Git Bash on Windows) so exit codes propagate
+      # identically; the default PowerShell wrapper hides cargo's code (D-029).
+      - name: cargo test --all-targets
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --all-targets --locked 2>&1 | tee "$RUNNER_TEMP/test-log.txt"
+      # Failure details are also emitted as annotations, which stay readable
+      # in the public check-run API without downloading the job log (D-029).
+      - name: Report failing tests
+        if: failure()
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/test-log.txt"
+          if [ ! -f "$log" ]; then
+            echo "::error::cargo test produced no log on ${{ matrix.os }}"
+            exit 0
+          fi
+          {
+            echo "### cargo test failed on ${{ matrix.os }}"
+            echo '```'
+            grep -E "panicked at|^failures:|^---- |^error(\[E[0-9]+\])?:|test result: FAILED|\*\*\* Signal" "$log" | head -n 30 || true
+            echo '```'
+            echo "#### Last 60 lines"
+            echo '```'
+            tail -n 60 "$log" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          grep -E "panicked at|^failures:|^---- |^error(\[E[0-9]+\])?:|test result: FAILED" "$log" \
+            | head -n 10 \
+            | while IFS= read -r line; do
+                line=${line//'%'/%25}
+                echo "::error::${line:0:800}"
+              done
 
   deny:
     name: cargo-deny
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          command: check licenses advisories bans
+          command: check
+          command-arguments: licenses advisories bans

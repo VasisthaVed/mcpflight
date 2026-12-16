@@ -1,12 +1,37 @@
+# cargo-deny gate (see DECISIONS.md D-028).
+#
+# Scanned against the full dependency graph; every entry below is a license
+# that an actual transitive crate uses today. Keep this list minimal: a new
+# dependency under any other license must fail CI until it is reviewed.
 [advisories]
-vulnerability = "deny"
-unmaintained = "warn"
-unsound = "warn"
+# A yanked dependency is not automatically a vulnerability, but never ship one
+# silently.
+yanked = "warn"
+# Unmaintained/unsound crates are errors when *we* depend on them directly;
+# for the transitive tail they are reported as warnings.
+unmaintained = "workspace"
+unsound = "workspace"
 
 [licenses]
-default = "deny"
-allow = ["MIT", "Apache-2.0"]
+# All licenses are denied unless listed here.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    # unicode-ident: "(MIT OR Apache-2.0) AND Unicode-3.0" (proc-macro2 tail)
+    "Unicode-3.0",
+    # ar_archive_writer (Windows-only build dependency)
+    "Apache-2.0 WITH LLVM-exception",
+    # wezterm-bidi (crossterm/ratatui tail)
+    "Unicode-DFS-2016",
+    # terminfo (Unix-only crossterm dependency)
+    "WTFPL",
+    # foldhash (transitive)
+    "Zlib",
+]
 confidence-threshold = 0.8
+# The graph is platform-dependent: cargo-deny runs on Linux in CI, where the
+# Windows-only allowances above are absent. That is expected, not a stale entry.
+unused-allowed-license = "allow"
 
 [bans]
 multiple-versions = "warn"
