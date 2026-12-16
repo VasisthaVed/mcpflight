@@ -8,6 +8,10 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Store schema versioning (`PRAGMA user_version`): every session file now
+  records its schema version, older files are stamped on writer open, and a
+  file from a newer schema is refused with a clear message instead of being
+  misread (D-034).
 - Manifest hashes are now HMACs under a per-install key over the *unredacted*
   canonical form: a `tools/list` change confined to a redacted field still trips
   drift detection, while the stored hash stays unattackable. Context tax is

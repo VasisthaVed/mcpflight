@@ -513,6 +513,31 @@ Status: `PROPOSED | ACCEPTED | SUPERSEDED`
   (Windows has no chmod). Losing the key resets drift history but loses no
   recordings. Replay's deterministic placeholders remain P3-5.
 
+## D-034 - On-disk schema is versioned (`PRAGMA user_version`)
+- **Status**: ACCEPTED
+- **Date**: 2026-12-16
+- **Context**: v0.1.0 shipped a persistent SQLite format to crates.io users.
+  Persistent formats are ABIs: without a version marker, a future schema
+  change cannot tell "old file, migrate it" from "new file, this binary
+  cannot read it" - and silent misreads are worse than refusals (council
+  cross-examination, 2026-12-16).
+- **Options**:
+  - Keep evolving the schema implicitly (CREATE IF NOT EXISTS + additive
+    ALTERs only): works until a change is not additive.
+  - `PRAGMA user_version` marker with stepwise migration (chosen).
+  - A version table: equivalent power, more moving parts for one integer.
+- **Decision**: `SCHEMA_VERSION = 1` now. 1 is the v0.1.0 layout; files
+  written before markers existed carry `user_version = 0` and read as v1.
+  The writer stamps the current version on open after additive migrations;
+  both open paths refuse a newer marker with a clear "upgrade mcpflight"
+  message. SQLite itself stays (D-007): the engine was never the problem -
+  the missing version discipline was.
+- **Consequences**: Every future schema bump ships a migration step plus a
+  golden fixture of the previous version's DDL (the V01 fixture is the
+  template). Downgrading mcpflight across a schema bump loses access to
+  newer stores until upgraded again - deliberate, and said out loud.
+
+
 
 
 ## D-028 - cargo-deny CI is current-config and allow-lists transitive licenses

@@ -76,6 +76,15 @@ pub struct ManifestRow {
     pub est_tokens: i64,
 }
 
+/// Current on-disk schema version, stored in `PRAGMA user_version` (D-034).
+///
+/// Version 1 is the v0.1.0 layout. Files written before versioning existed
+/// carry `user_version = 0` and are the same layout without the marker:
+/// readers treat 0 as 1, and the writer stamps 1 on open. Bump this only
+/// together with a migration in `migrate_to_current` and a golden fixture
+/// of the previous version's DDL in the tests.
+pub const SCHEMA_VERSION: i64 = 1;
+
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -148,13 +157,29 @@ impl Store {
     /// Open an existing store read-only (readers must never mutate a session
     /// file; WAL databases need the writer's `-shm` file, which is present
     /// while a session is live and checkpoints away on close).
+    ///
+    /// A store written by a newer schema than this binary understands is
+    /// refused rather than misread (D-034).
     pub fn open_existing(path: &Path) -> Result<Store> {
         let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
+        let stored = schema_version(&conn)?;
+        if stored > SCHEMA_VERSION {
+            return Err(format!(
+                "store schema v{stored} is newer than this binary understands (v{SCHEMA_VERSION}); upgrade mcpflight to read {}",
+                path.display()
+            )
+            .into());
+        }
         Ok(Store { conn })
+    }
+
+    /// The `user_version` marker of this store (0 = pre-versioning v0.1 file).
+    pub fn schema_version(&self) -> Result<i64> {
+        Ok(schema_version(&self.conn)?)
     }
 
     /// Borrow the raw connection (for batched recorder transactions).
@@ -417,13 +442,35 @@ impl Store {
 /// Bring a database written by an older build up to the current schema.
 /// New files already have every column (the `CREATE TABLE IF NOT EXISTS`
 /// above is a no-op for them); old files get the additive columns here.
-fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+///
+/// Version policy (D-034): a marker newer than this binary is refused with a
+/// clear message; an older marker runs the additive steps and is re-stamped.
+/// Each future bump of `SCHEMA_VERSION` adds its step here plus a golden
+/// fixture of the previous version in the tests.
+fn migrate(conn: &Connection) -> Result<()> {
+    let stored: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if stored > SCHEMA_VERSION {
+        return Err(format!(
+            "store schema v{stored} is newer than this binary understands (v{SCHEMA_VERSION}); upgrade mcpflight before writing"
+        )
+        .into());
+    }
     if !has_column(conn, "sessions", "dropped_records")? {
         conn.execute_batch(
             "ALTER TABLE sessions ADD COLUMN dropped_records INTEGER NOT NULL DEFAULT 0",
         )?;
     }
+    // v0 (no marker, v0.1 layout) -> v1: layout already identical; the
+    // additive steps above are the whole migration. Stamp the marker.
+    if stored < SCHEMA_VERSION {
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
     Ok(())
+}
+
+/// Read the stored `PRAGMA user_version` (0 when the file predates markers).
+fn schema_version(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("PRAGMA user_version", [], |row| row.get(0))
 }
 
 /// Whether `table` has a column named `column` (`table` is always an
@@ -773,5 +820,117 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(dir.join("old.db-wal"));
         let _ = std::fs::remove_file(dir.join("old.db-shm"));
+    }
+
+    /// The exact DDL shipped in v0.1.0 (before `user_version` markers, D-034).
+    /// Golden fixture: this string must never be "updated" to match SCHEMA -
+    /// it represents files already on users' disks.
+    const V01_DDL: &str = "
+        CREATE TABLE sessions (
+            id               INTEGER PRIMARY KEY,
+            uid              TEXT NOT NULL UNIQUE,
+            server_name      TEXT NOT NULL,
+            started_at_us    INTEGER NOT NULL,
+            ended_at_us      INTEGER,
+            transport        TEXT NOT NULL,
+            protocol_version TEXT,
+            client_info      TEXT,
+            server_info      TEXT,
+            command          TEXT NOT NULL,
+            dropped_records  INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE frames (
+            id            INTEGER PRIMARY KEY,
+            session_id    INTEGER NOT NULL REFERENCES sessions(id),
+            seq           INTEGER NOT NULL,
+            ts_us         INTEGER NOT NULL,
+            direction     TEXT NOT NULL CHECK (direction IN ('c2s', 's2c')),
+            kind          TEXT NOT NULL,
+            method        TEXT,
+            rpc_id        TEXT,
+            request_id    INTEGER REFERENCES frames(id),
+            latency_us    INTEGER,
+            result_type   TEXT,
+            is_error      INTEGER NOT NULL DEFAULT 0,
+            error_code    INTEGER,
+            payload_bytes INTEGER NOT NULL,
+            raw           TEXT NOT NULL
+        );
+        CREATE INDEX frames_session_seq ON frames(session_id, seq);
+        CREATE INDEX frames_request     ON frames(request_id);
+        CREATE TABLE manifests (
+            id          INTEGER PRIMARY KEY,
+            session_id  INTEGER NOT NULL REFERENCES sessions(id),
+            ts_us       INTEGER NOT NULL,
+            hash        TEXT NOT NULL,
+            canonical   TEXT NOT NULL,
+            est_tokens  INTEGER NOT NULL
+        );
+        CREATE INDEX manifests_session ON manifests(session_id, ts_us);
+        INSERT INTO sessions (id, uid, server_name, started_at_us, ended_at_us,
+                              transport, command, dropped_records)
+        VALUES (1, 'v01-1', 'echo', 1000, 2000, 'stdio', 'fake-server', 3);
+        INSERT INTO frames (session_id, seq, ts_us, direction, kind, method,
+                            rpc_id, payload_bytes, raw)
+        VALUES (1, 0, 1100, 'c2s', 'request', 'tools/list', '1', 51,
+                '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}');
+        INSERT INTO manifests (session_id, ts_us, hash, canonical, est_tokens)
+        VALUES (1, 1100, 'abc123', '[{\"name\":\"echo\"}]', 9);
+    ";
+
+    #[test]
+    fn v01_store_opens_stamps_and_refuses_newer_schema() {
+        let dir = std::env::temp_dir().join(format!("mcpflight-test-{}-v01", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v01.db");
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+
+        // Build the golden v0.1 file exactly as v0.1.0 wrote it (no marker).
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(V01_DDL).unwrap();
+            let marker: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(marker, 0, "fixture must start unmarked");
+        }
+
+        // Read-only open reads the data and does not stamp (readers never write).
+        let reader = Store::open_existing(&path).unwrap();
+        assert_eq!(reader.schema_version().unwrap(), 0);
+        let session = reader.session_by_uid("v01-1").unwrap().unwrap();
+        assert_eq!(session.dropped_records, 3);
+        let frames = reader.load_frames(1).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].method.as_deref(), Some("tools/list"));
+        assert_eq!(reader.load_manifests(1).unwrap().len(), 1);
+        drop(reader);
+
+        // Writer open stamps SCHEMA_VERSION and preserves every row.
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        assert_eq!(store.load_frames(1).unwrap().len(), 1);
+        drop(store);
+
+        // A file claiming a newer schema is refused on BOTH open paths.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        assert!(Store::open_existing(&path).is_err());
+        match Store::open(&path) {
+            Ok(_) => panic!("newer schema must be refused on the writer path too"),
+            Err(e) => assert!(
+                format!("{e}").contains("newer"),
+                "refusal must be clear: {e}"
+            ),
+        }
+
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 }
