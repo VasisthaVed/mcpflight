@@ -6,6 +6,8 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-16
+
 ### Added
 
 - `init` grows up: VS Code `servers` JSON and Codex TOML
@@ -21,19 +23,10 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `mcpflight completions <shell>` and `mcpflight man`: shell completion scripts
   and a man page from the clap definition; release archives now stage both
   (P0-10).
-
-## [0.1.1] - 2026-12-16
-
-### Added
-
 - No-call drift mode for `verify`: `mcpflight verify <session> -- <server>` spawns
   the server, asks only for `tools/list`, and exits non-zero when the live
   manifest differs from the recording - stale-recording detection with zero
   side effects, safe for CI (P3-8). `--live` keeps the gated re-fire behavior.
-- Store schema versioning (`PRAGMA user_version`): every session file now
-  records its schema version, older files are stamped on writer open, and a
-  file from a newer schema is refused with a clear message instead of being
-  misread (D-034).
 - `mcpflight query <session> --sql "..."`: read-only SQL escape hatch over a
   session store (store opened read-only, writes refused by SQLite itself;
   `--limit`, `--table`) (P2-11).
@@ -45,6 +38,18 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   before matching, so same-secret calls match and different-secret calls do
   not; `--ignore-pointer` declares volatile fields; misses name the first
   differing JSON pointer (D-037).
+
+## [0.1.1] - 2026-12-16
+
+### Added
+
+- Store schema versioning (`PRAGMA user_version`): every session file now
+  records its schema version, older files are stamped on writer open, and a
+  file from a newer schema is refused with a clear message instead of being
+  misread (D-034).
+
+### Fixed
+
 - Recorder: a failed batch now rolls back its in-memory state (seq, pairing
   maps, manifest hash) together with the SQL transaction, and its frames are
   counted in the persisted dropped counter instead of vanishing after a log
