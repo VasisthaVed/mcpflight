@@ -8,6 +8,9 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Per-tool stats (P2-8): `stats` text and JSON now break down calls, paired
+  errors, p50/p95/p99 latency and payload bytes per tool, plus a context-tax
+  growth line across manifest snapshots.
 - HTTP capture (`wrap --url`): loopback reverse proxy for Streamable HTTP MCP
   servers (http + https via rustls), recording into the same per-session store
   as stdio capture - stats, TUI, replay, and context tax all work over HTTP

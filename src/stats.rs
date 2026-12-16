@@ -124,6 +124,21 @@ pub struct ToolCost {
     pub marginal_est_tokens: i64,
 }
 
+/// Per-tool runtime statistics (P2-8): calls, paired errors, latency
+/// percentiles from paired responses, and total payload bytes on the wire
+/// for that tool (requests + paired responses).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ToolStats {
+    pub name: String,
+    pub calls: usize,
+    pub errors: usize,
+    pub latency_p50_us: Option<i64>,
+    pub latency_p95_us: Option<i64>,
+    pub latency_p99_us: Option<i64>,
+    /// Sum of request and paired-response `payload_bytes`.
+    pub payload_bytes: i64,
+}
+
 /// Context tax for a session: token estimates from its latest manifest.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ContextTax {
@@ -154,6 +169,13 @@ pub struct SessionStats {
     pub latency_p50_us: Option<i64>,
     pub latency_p95_us: Option<i64>,
     pub distinct_tools: Vec<String>,
+    /// Per-tool runtime breakdown sorted by calls desc, then name.
+    pub tool_stats: Vec<ToolStats>,
+    /// How many manifest snapshots were captured in this session.
+    pub manifest_snapshots: usize,
+    /// Stored-estimate growth from first to latest manifest (signed tokens);
+    /// `None` with fewer than two snapshots.
+    pub context_tax_growth_tokens: Option<i64>,
     pub context_tax: Option<ContextTax>,
 }
 
@@ -329,6 +351,64 @@ pub fn compute_stats_with(
         }
     }
 
+    // Per-tool runtime stats (P2-8): requests carry the tool name; responses
+    // attribute errors/latency/bytes through their pairing back to it.
+    let tool_stats = {
+        #[derive(Default)]
+        struct Agg {
+            calls: usize,
+            errors: usize,
+            latencies: Vec<i64>,
+            payload_bytes: i64,
+        }
+        let mut by_tool: BTreeMap<String, Agg> = BTreeMap::new();
+        let mut request_tool: std::collections::HashMap<i64, String> =
+            std::collections::HashMap::new();
+        for f in frames {
+            if let Some(name) = frame_tool_name(f) {
+                request_tool.insert(f.rowid, name.clone());
+                let agg = by_tool.entry(name).or_default();
+                agg.calls += 1;
+                agg.payload_bytes += f.payload_bytes;
+            }
+        }
+        for f in frames {
+            if let Some(req) = f.request_id
+                && let Some(name) = request_tool.get(&req)
+            {
+                let agg = by_tool.entry(name.clone()).or_default();
+                if f.is_error {
+                    agg.errors += 1;
+                }
+                agg.payload_bytes += f.payload_bytes;
+                if let Some(lat) = f.latency_us {
+                    agg.latencies.push(lat);
+                }
+            }
+        }
+        let mut stats: Vec<ToolStats> = by_tool
+            .into_iter()
+            .map(|(name, agg)| ToolStats {
+                name,
+                calls: agg.calls,
+                errors: agg.errors,
+                latency_p50_us: percentile(&agg.latencies, 0.50),
+                latency_p95_us: percentile(&agg.latencies, 0.95),
+                latency_p99_us: percentile(&agg.latencies, 0.99),
+                payload_bytes: agg.payload_bytes,
+            })
+            .collect();
+        stats.sort_by(|a, b| b.calls.cmp(&a.calls).then(a.name.cmp(&b.name)));
+        stats
+    };
+
+    let context_tax_growth_tokens = match (manifests.first(), manifests.last()) {
+        (Some(first), Some(last)) if manifests.len() >= 2 => {
+            Some(last.est_tokens - first.est_tokens)
+        }
+        _ => None,
+    };
+
     SessionStats {
         uid: session.uid.clone(),
         server_name: session.server_name.clone(),
@@ -341,9 +421,20 @@ pub fn compute_stats_with(
         latency_p50_us: percentile(&latencies, 0.50),
         latency_p95_us: percentile(&latencies, 0.95),
         distinct_tools: tool_counts.into_keys().collect(),
+        tool_stats,
+        manifest_snapshots: manifests.len(),
+        context_tax_growth_tokens,
         context_tax: manifests
             .last()
             .and_then(|m| context_tax_for_manifest_with(m, tokenizer, projection)),
+    }
+}
+
+/// Format a latency percentile in ms, or `-` when there were no samples.
+fn fmt_ms(us: Option<i64>) -> String {
+    match us {
+        Some(v) => format!("{:.1}ms", v as f64 / 1000.0),
+        None => "-".to_string(),
     }
 }
 
@@ -365,8 +456,25 @@ pub fn format_stats_text(s: &SessionStats) -> String {
         }
         _ => out.push_str("  latency n/a (no paired responses)\n"),
     }
-    if !s.distinct_tools.is_empty() {
-        out.push_str(&format!("  tools: {}\n", s.distinct_tools.join(", ")));
+    if !s.tool_stats.is_empty() {
+        for t in &s.tool_stats {
+            out.push_str(&format!(
+                "  tool {:<24} calls={} errors={} p50={} p95={} p99={} bytes={}\n",
+                t.name,
+                t.calls,
+                t.errors,
+                fmt_ms(t.latency_p50_us),
+                fmt_ms(t.latency_p95_us),
+                fmt_ms(t.latency_p99_us),
+                t.payload_bytes,
+            ));
+        }
+    }
+    if let Some(growth) = s.context_tax_growth_tokens {
+        out.push_str(&format!(
+            "  context tax growth (stored estimates): {growth:+} tokens across {} manifest snapshot(s)\n",
+            s.manifest_snapshots
+        ));
     }
     match &s.context_tax {
         Some(tax) => {
@@ -625,6 +733,75 @@ mod tests {
         assert!(text.contains("context tax"));
         assert!(text.contains("o200k_base"));
         assert!(text.contains("marginals"));
+    }
+
+    #[test]
+    fn per_tool_stats_aggregate_calls_errors_and_latency() {
+        let echo_req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}}"#;
+        let other_req = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"other","arguments":{}}}"#;
+        let ok_resp = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#;
+        let err_resp = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[],"isError":true}}"#;
+
+        let mut frames = vec![
+            frame_row(0, "request", Some("tools/call"), None, echo_req, false),
+            frame_row(1, "response", None, Some(1000), ok_resp, false),
+            frame_row(2, "request", Some("tools/call"), None, echo_req, false),
+            frame_row(3, "response", None, Some(3000), err_resp, true),
+            frame_row(4, "request", Some("tools/call"), None, echo_req, false),
+            frame_row(5, "response", None, Some(2000), ok_resp, false),
+            frame_row(6, "request", Some("tools/call"), None, other_req, false),
+            frame_row(7, "response", None, Some(9000), ok_resp, false),
+        ];
+        // Pair responses to their requests (rowid = seq + 1 in this helper).
+        for i in [1usize, 3, 5, 7] {
+            frames[i].request_id = Some(frames[i - 1].rowid);
+        }
+
+        let manifest = |rowid: i64, ts_us: i64, est_tokens: i64| ManifestRow {
+            rowid,
+            session_id: 1,
+            ts_us,
+            hash: format!("h{rowid}"),
+            canonical: r#"[{"name":"echo","description":"Echo.","inputSchema":{"type":"object"}}]"#
+                .into(),
+            est_tokens,
+        };
+        let stats = compute_stats(
+            &session(),
+            &frames,
+            &[manifest(1, 0, 100), manifest(2, 5000, 145)],
+        );
+
+        assert_eq!(stats.tool_stats.len(), 2);
+        let echo = &stats.tool_stats[0];
+        assert_eq!(echo.name, "echo", "sorted by calls desc");
+        assert_eq!(echo.calls, 3);
+        assert_eq!(echo.errors, 1);
+        // Latencies [1000, 3000, 2000] -> sorted [1000, 2000, 3000].
+        assert_eq!(echo.latency_p50_us, Some(2000));
+        assert_eq!(echo.latency_p95_us, Some(3000));
+        assert_eq!(echo.latency_p99_us, Some(3000));
+        let echo_bytes: i64 = [echo_req.len() * 3, ok_resp.len() * 2 + err_resp.len()]
+            .iter()
+            .sum::<usize>() as i64;
+        assert_eq!(echo.payload_bytes, echo_bytes);
+
+        let other = &stats.tool_stats[1];
+        assert_eq!(other.name, "other");
+        assert_eq!(other.calls, 1);
+        assert_eq!(other.errors, 0);
+        assert_eq!(other.latency_p50_us, Some(9000));
+
+        assert_eq!(stats.manifest_snapshots, 2);
+        assert_eq!(stats.context_tax_growth_tokens, Some(45));
+
+        let text = format_stats_text(&stats);
+        assert!(text.contains("tool echo"), "per-tool line: {text}");
+        assert!(
+            text.contains("calls=3 errors=1"),
+            "per-tool counters: {text}"
+        );
+        assert!(text.contains("context tax growth"), "growth line: {text}");
     }
 
     /// Golden context-tax test over a seeded two-server fleet (P2-6).

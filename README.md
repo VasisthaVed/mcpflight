@@ -59,7 +59,7 @@ with a terminal-native UI. It never sends your prompts or tool results anywhere.
 | `mcpflight wrap [--server-name N] -- <server command>` | Transparent per-server capture shim (stdio) |
 | `mcpflight wrap --url <upstream> [--listen 127.0.0.1:8765]` | HTTP capture proxy for Streamable HTTP servers (records into the same store) |
 | `mcpflight init [--config <path>] [--dry-run]` | Wrap this host's stdio MCP servers in place (backs up configs) |
-| `mcpflight stats [session]` | p50/p95 latency, error rate, context tax |
+| `mcpflight stats [session]` | p50/p95 latency, error rate, per-tool calls/errors/percentiles, context tax |
 | `mcpflight tui [session]` | Live multi-session timeline in the terminal |
 | `mcpflight audit [session]` | Anomaly tripwires: manifest drift, suspicious tools, loops… |
 | `mcpflight replay <session>` | **Safe mock replay** - the recording stands in for the server; upstream never runs |
