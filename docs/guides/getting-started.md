@@ -63,7 +63,7 @@ only, and exported files can contain secrets.
 mcpflight sessions            # what was recorded, when, how many errors
 mcpflight stats               # latency p50/p95, errors, and the context tax per server
 mcpflight stats --json        # machine-readable
-mcpflight tui                 # interactive timeline (q quits, / filters)
+mcpflight tui                 # timeline viewer (q quits, / filters; snapshot at launch)
 mcpflight audit               # anomaly tripwires: manifest drift, suspicious tools, loops…
 mcpflight doctor              # paths/permissions sanity check
 ```

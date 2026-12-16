@@ -63,7 +63,7 @@ enum Commands {
         #[arg(long, default_value = "anthropic")]
         projection: String,
     },
-    /// Live multi-session timeline in the terminal.
+    /// Multi-session timeline viewer in the terminal (static snapshot at launch).
     Tui {
         /// Restrict to one session (uid or unique prefix); default: all.
         session: Option<String>,
