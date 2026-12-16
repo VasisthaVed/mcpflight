@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::redact::{RedactPolicy, redact_line};
 use crate::stats::{LoadedSession, frame_tool_name};
-use crate::store::{FrameRow, Result};
+use crate::store::{FrameRow, Result, canonical_value, hmac_sha256_hex, sha256_hex};
 use crate::tree::ProcessTree;
 
 /// Options for live verification.
@@ -187,6 +187,114 @@ fn expected_response(loaded: &LoadedSession, request_rowid: i64) -> Option<&Fram
         .frames
         .iter()
         .find(|f| f.request_id == Some(request_rowid))
+}
+
+/// Outcome of a no-call drift check (P3-8).
+#[derive(Debug)]
+pub struct DriftReport {
+    /// True when the live manifest differs from the latest recorded one.
+    pub drifted: bool,
+    /// Hash of the latest recorded manifest in the session.
+    pub recorded_hash: String,
+    /// Candidate hashes computed for the live manifest (see
+    /// `manifest_hash_candidates`); the first is the keyed identity when a
+    /// key is installed.
+    pub live_hashes: Vec<String>,
+    /// Number of tools the live server advertised.
+    pub tool_count: usize,
+}
+
+/// Candidate identity hashes for a live `tools` array, covering every way a
+/// recording could have hashed it (D-033): keyed HMAC over the unredacted
+/// canonical form, unkeyed sha256 of the redacted form, and unkeyed sha256
+/// of the unredacted form (a `full`-capture fallback session).
+pub fn manifest_hash_candidates(tools: &Value, key: Option<&[u8]>) -> Vec<String> {
+    let unredacted = canonical_value(tools);
+    let mut out = Vec::new();
+    if let Some(k) = key {
+        out.push(hmac_sha256_hex(k, &unredacted));
+    }
+    out.push(sha256_hex(&redact_line(
+        &unredacted,
+        RedactPolicy::Redacted,
+    )));
+    out.push(sha256_hex(&unredacted));
+    out
+}
+
+/// No-call drift check (P3-8): spawn the server, ask only for its tool list,
+/// and compare identities against the latest recorded manifest. No recorded
+/// call is ever re-fired, so this is safe to run in CI against production
+/// servers - unlike `--live` verify.
+pub fn drift_check(loaded: &LoadedSession, command: &[String]) -> Result<DriftReport> {
+    if command.is_empty() {
+        return Err("verify: empty server command".into());
+    }
+    let Some(recorded) = loaded.manifests.last() else {
+        return Err(
+            "verify: no tools/list manifest recorded in this session; nothing to drift-check against"
+                .into(),
+        );
+    };
+    let recorded_hash = recorded.hash.clone();
+    let key = crate::config::load_key();
+
+    let (mut child, tree) = ProcessTree::spawn(
+        Command::new(&command[0])
+            .args(&command[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit()),
+    )?;
+    let mut child_stdin = child.stdin.take().expect("stdin piped");
+    let child_stdout = child.stdout.take().expect("stdout piped");
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || pump_lines(child_stdout, tx));
+
+    // Minimal handshake, then ask for the tool list. Any response carrying
+    // `result.tools` wins, so both spec eras work without assuming one.
+    let mut send = |line: &str| -> Result<()> {
+        writeln!(child_stdin, "{line}")?;
+        child_stdin.flush()?;
+        Ok(())
+    };
+    send(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"mcpflight-drift-check","version":"0.1"}}}"#,
+    )?;
+    send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)?;
+    send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)?;
+
+    let mut live_tools: Option<Value> = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(line) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&line)
+                    && let Some(tools) = v.get("result").and_then(|r| r.get("tools"))
+                    && tools.is_array()
+                {
+                    live_tools = Some(tools.clone());
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    drop(child_stdin);
+    let _ = tree.terminate(&mut child);
+
+    let Some(tools) = live_tools else {
+        return Err("verify: live server never returned a tools/list result".into());
+    };
+    let tool_count = tools.as_array().map(|a| a.len()).unwrap_or(0);
+    let live_hashes = manifest_hash_candidates(&tools, key.as_deref());
+    Ok(DriftReport {
+        drifted: !live_hashes.contains(&recorded_hash),
+        recorded_hash,
+        live_hashes,
+        tool_count,
+    })
 }
 
 /// Re-fire recorded client→server traffic at a live upstream server and
@@ -442,6 +550,42 @@ mod tests {
         assert!(response_id_matches(&string, 3));
         assert!(!response_id_matches(&numeric, 4));
         assert!(!response_id_matches(&serde_json::json!({"result": {}}), 3));
+    }
+
+    #[test]
+    fn drift_candidates_cover_keyed_redacted_and_unredacted_identities() {
+        // Mirrors capture (D-033): the same tools array hashed three ways.
+        // A change confined to a redacted field moves the keyed and
+        // unredacted candidates but not the redacted one.
+        let t1: Value = serde_json::from_str(
+            r#"[{"name":"t","description":"d","inputSchema":{"type":"object"},"token":"aaaa1111"}]"#,
+        )
+        .unwrap();
+        let t2: Value = serde_json::from_str(
+            r#"[{"name":"t","description":"d","inputSchema":{"type":"object"},"token":"bbbb2222"}]"#,
+        )
+        .unwrap();
+        let key = b"test-key";
+
+        let c1 = manifest_hash_candidates(&t1, Some(key));
+        let c2 = manifest_hash_candidates(&t2, Some(key));
+        assert_eq!(c1.len(), 3, "keyed session yields three candidates");
+        assert_ne!(c1[0], c2[0], "keyed HMAC must see through redaction");
+        assert_eq!(c1[1], c2[1], "redacted-form hash is blind to the change");
+        assert_ne!(c1[2], c2[2], "unredacted hash sees the change");
+
+        // No key installed (fallback recordings): two candidates.
+        let bare = manifest_hash_candidates(&t1, None);
+        assert_eq!(bare.len(), 2);
+        assert_eq!(bare[0], c1[1], "fallback recorded identity is still found");
+        assert_eq!(bare[1], c1[2]);
+
+        // A recorded keyed hash matching any candidate means "no drift".
+        assert!(c1.contains(&c1[0]));
+        assert!(
+            !c2.contains(&c1[0]),
+            "changed secret field drifts the keyed identity"
+        );
     }
 
     #[test]

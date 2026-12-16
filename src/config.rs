@@ -53,6 +53,13 @@ pub fn load_or_create_key() -> std::io::Result<Vec<u8>> {
     load_or_create_key_at(&key_path())
 }
 
+/// Load the per-install manifest key if one exists (never creates it).
+pub fn load_key() -> Option<Vec<u8>> {
+    std::fs::read_to_string(key_path())
+        .ok()
+        .and_then(|text| hex_decode(text.trim()))
+}
+
 /// `load_or_create_key` for an explicit path (tests use a temp file).
 pub fn load_or_create_key_at(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     if let Ok(text) = std::fs::read_to_string(path) {

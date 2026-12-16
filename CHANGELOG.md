@@ -10,6 +10,10 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- No-call drift mode for `verify`: `mcpflight verify <session> -- <server>` spawns
+  the server, asks only for `tools/list`, and exits non-zero when the live
+  manifest differs from the recording - stale-recording detection with zero
+  side effects, safe for CI (P3-8). `--live` keeps the gated re-fire behavior.
 - Store schema versioning (`PRAGMA user_version`): every session file now
   records its schema version, older files are stamped on writer open, and a
   file from a newer schema is refused with a clear message instead of being

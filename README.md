@@ -60,7 +60,8 @@ with a terminal-native UI. It never sends your prompts or tool results anywhere.
 | `mcpflight tui [session]` | Live multi-session timeline in the terminal |
 | `mcpflight audit [session]` | Anomaly tripwires: manifest drift, suspicious tools, loops… |
 | `mcpflight replay <session>` | **Safe mock replay** - the recording stands in for the server; upstream never runs |
-| `mcpflight verify --live <session> -- <server command>` | Opt-in live re-fire to detect stale recordings (gated) |
+| `mcpflight verify <session> -- <server command>` | **No-call drift check**: compares the live `tools/list` against the recording (never executes recorded calls) |
+| `mcpflight verify --live <session> -- <server command>` | Opt-in live re-fire to detect stale recordings (gated; re-executes calls) |
 | `mcpflight export <session>` | Portable JSONL traces |
 | `mcpflight sessions` | List recorded sessions (with total disk usage) |
 | `mcpflight prune [--older-than 30d] [--max-size 500MB]` | Delete old session stores; active captures are never deleted |

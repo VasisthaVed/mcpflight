@@ -94,12 +94,15 @@ enum Commands {
         #[arg(long, value_name = "N")]
         max_latency_ms: Option<u64>,
     },
-    /// Re-fire a session at the live server and diff (requires --live; gated).
+    /// Check a session against a live server. Without --live: drift-check
+    /// tools/list only (no calls executed). With --live: re-fire recorded
+    /// calls and diff (gated).
     Verify {
-        /// Actually execute against the live server (re-runs tool calls!).
+        /// Actually execute recorded calls against the live server (re-runs
+        /// tool calls!). Omit for the no-call drift check.
         #[arg(long)]
         live: bool,
-        /// Also re-fire tools not annotated read-only.
+        /// With --live: also re-fire tools not annotated read-only.
         #[arg(long)]
         allow_mutating: bool,
         /// Session to verify.
@@ -427,13 +430,38 @@ fn cmd_verify(
     query: &str,
     command: &[String],
 ) -> Result<ExitCode> {
-    if !live {
-        eprintln!(
-            "mcpflight verify: refusing to run without --live (live verify re-executes recorded tool calls against the real server)"
-        );
-        return Ok(ExitCode::from(2));
-    }
     let loaded = load_one(query)?;
+    if !live {
+        // Default path (P3-8): drift check only. No recorded call is
+        // re-fired, so this is safe against production servers and CI.
+        eprintln!(
+            "mcpflight verify: drift check (no tool calls will be executed) against: {}",
+            command.join(" ")
+        );
+        let report = mcpflight::verify::drift_check(&loaded, command)?;
+        if report.drifted {
+            println!("drift: live tools/list differs from the latest recording");
+            println!(
+                "  recorded manifest: {}",
+                &report.recorded_hash[..12.min(report.recorded_hash.len())]
+            );
+            println!(
+                "  live manifest:     {} ({} tools)",
+                report
+                    .live_hashes
+                    .first()
+                    .map(|h| &h[..12.min(h.len())])
+                    .unwrap_or("?"),
+                report.tool_count
+            );
+            return Ok(ExitCode::from(1));
+        }
+        println!(
+            "drift: live tools/list matches the latest recording ({} tools)",
+            report.tool_count
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
     eprintln!(
         "mcpflight verify: LIVE mode - recorded calls will execute against: {}",
         command.join(" ")
