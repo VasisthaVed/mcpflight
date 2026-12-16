@@ -17,7 +17,7 @@ meta:
 
 items:
   # ---- Phase 0: Foundation ----
-  P0-1: { phase: 0, title: "Reserve final name + org + domain", status: PROPOSED, evidence: null }
+  P0-1: { phase: 0, title: "Reserve final name + org + domain", status: VERIFIED, evidence: "2026-12-16: crate name registered by first publish (mcpflight 0.1.0 on crates.io); GitHub repo VasisthaVed/mcpflight live. Domain not reserved (optional)." }
   P0-2: { phase: 0, title: "Cargo scaffold (edition 2024, MSRV 1.89, dual license)", status: TESTED, evidence: "cargo build/test exit 0 on rustc 1.100.1 (gnu toolchain; local MSVC link.exe shadowed by coreutils)" }
   P0-3: { phase: 0, title: "CI: fmt, clippy -D warnings, test, cargo-deny", status: VERIFIED, evidence: "Actions run 49733251329 (commit 31b895b, 2026-12-16) green on all six jobs: Format 9s, Clippy 47s, Test ubuntu 72s / macos 117s / windows 126s, cargo-deny 25s (checks executed, not skipped). Supersedes the 2026-12-14 local-only evidence; first public run 49552592078 failed windows + deny (F-13)." }
   P0-4: { phase: 0, title: "Repo hygiene docs (CONTRIBUTING, PR template, CHANGELOG, SECURITY stub)", status: TESTED, evidence: "CONTRIBUTING.md, .github/pull_request_template.md, CHANGELOG.md, SECURITY.md present" }
@@ -58,7 +58,7 @@ items:
 
   # ---- Phase 6: Launch ----
   P6-1: { phase: 6, title: "Docs complete (Diataxis)", status: TESTED, evidence: "guides/getting-started.md + explanation/{detector-eval,threat-model}.md + reference in code docs; Diataxis folders populated" }
-  P6-2: { phase: 6, title: "cargo-dist release + v0.1.0 publish", status: IMPLEMENTED, evidence: "2026-12-16: release workflow cleaned (single mcpflight binary, binstall metadata) and tag v0.1.0 pushed -> GitHub Release binaries. cargo package verifies in isolation; cargo install --path . installs exactly one binary (mcpflight 0.1.0). crates.io publish BLOCKED: account email not verified (crates.io/settings/profile) - retry with the one-time token once verified." }
+  P6-2: { phase: 6, title: "cargo-dist release + v0.1.0 publish", status: VERIFIED, evidence: "2026-12-16: release workflow cleaned (single mcpflight binary, binstall metadata); tag v0.1.0 -> GitHub Release run success. crates.io: mcpflight 0.1.0 published 2026-12-16 (cargo publish, uploaded to registry crates-io) after account email verification; cargo package verifies in isolation; cargo install --path . installs exactly one binary." }
   P6-3: { phase: 6, title: "Launch kit (HN, r/mcp, awesome list, X)", status: TESTED, evidence: "checklist written docs/guides/launch.md; execution blocked on GitHub org + demo GIF (P2-5)" }
   P6-4: { phase: 6, title: "Security policy + threat model", status: TESTED, evidence: "SECURITY.md + docs/explanation/threat-model.md (T1-T9 with mitigations)" }
 
