@@ -96,3 +96,5 @@ items:
   P3-8: { phase: 3, title: "No-call drift mode for verify (tools/list diff, non-zero exit; replaces --live in v0.1)", status: PROPOSED, evidence: "council A4" }
   P4-3: { phase: 4, title: "OTel collector round-trip proof (wrap -> SQLite -> OTLP -> collector -> Jaeger/Tempo) with published trace", status: PROPOSED, evidence: "council A12; P4-2 had no live smoke" }
   P1-9: { phase: 1, title: "HTTP/Streamable transport capture (v0.2 flagship; revisit D-010)", status: PROPOSED, evidence: "council A10; 66% of registry servers have remote endpoints (PLAN §9)" }
+  P0-8: { phase: 0, title: "MSRV job in CI (build/test on 1.89)", status: PROPOSED, evidence: "docs/plans/V0_2_PLAN.md item 2; declared MSRV is currently unverified" }
+  P2-11: { phase: 2, title: "mcpflight query: read-only SQL escape hatch over one session store", status: PROPOSED, evidence: "docs/plans/V0_2_PLAN.md item 6 (council A: queryable events)" }
