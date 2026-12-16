@@ -8,6 +8,10 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- HTTP capture (`wrap --url`): loopback reverse proxy for Streamable HTTP MCP
+  servers (http + https via rustls), recording into the same per-session store
+  as stdio capture - stats, TUI, replay, and context tax all work over HTTP
+  traffic (P1-9, D-035).
 - `mcpflight completions <shell>` and `mcpflight man`: shell completion scripts
   and a man page from the clap definition; release archives now stage both
   (P0-10).

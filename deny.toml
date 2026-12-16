@@ -27,6 +27,12 @@ allow = [
     "WTFPL",
     # foldhash (transitive)
     "Zlib",
+    # ring + rustls-webpki (upstream TLS for HTTP capture, P1-9/D-035)
+    "ISC",
+    # subtle (rustls-webpki dependency)
+    "BSD-3-Clause",
+    # webpki-roots 0.26 (Mozilla root store data)
+    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8
 # The graph is platform-dependent: cargo-deny runs on Linux in CI, where the

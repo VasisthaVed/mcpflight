@@ -7,6 +7,7 @@
 pub mod config;
 pub mod export;
 pub mod frame;
+pub mod http;
 pub mod init;
 pub mod redact;
 pub mod relay;

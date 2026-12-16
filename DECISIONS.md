@@ -537,6 +537,35 @@ Status: `PROPOSED | ACCEPTED | SUPERSEDED`
   template). Downgrading mcpflight across a schema bump loses access to
   newer stores until upgraded again - deliberate, and said out loud.
 
+## D-035 - HTTP capture is a loopback reverse proxy (`wrap --url`); rustls for upstream TLS
+- **Status**: ACCEPTED
+- **Date**: 2026-12-16
+- **Context**: v0 captured stdio only (D-010), while the majority of registry
+  servers are remote Streamable HTTP endpoints (PLAN section 9). The flagship
+  v0.2 item (P1-9) must capture HTTP traffic into the same Recorder/store
+  path without disturbing the stdio relay.
+- **Options**:
+  - Hand-rolled HTTP/1.1 + rustls client (chosen).
+  - `reqwest`/`hyper` stack: capable, but a large async surface for a
+    synchronous tool whose other half is threads (D-017).
+  - No TLS (http upstreams only): useless against real registry servers.
+- **Decision**: `mcpflight wrap --server-name N --url <upstream> [--listen
+  127.0.0.1:8765]` listens on loopback and forwards each client request to
+  the upstream URL (exact path), recording request/response frames into the
+  session store through the existing Recorder. Framing: Content-Length and
+  chunked bodies are decoded; responses are buffered whole (32 MiB cap) and
+  re-framed with Content-Length; SSE bodies are parsed for `data:` frames
+  but delivered buffered - true streaming tee is future work. Headers are
+  forwarded (Authorization included) but never persisted. Upstream TLS uses
+  rustls with webpki roots, ALPN http/1.1. The session's command field stores
+  the upstream URL with userinfo and query stripped.
+- **Consequences**: One listener thread per connection plus the existing
+  writer; shutdown mirrors stdio (Ctrl-C flag, drain, finish). Buffered SSE
+  adds latency for long streams - acceptable for the stateless core where
+  responses are short. `ring` joins the build (needs a C compiler, as does
+  bundled SQLite already).
+
+
 
 
 

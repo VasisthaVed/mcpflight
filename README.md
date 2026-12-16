@@ -34,8 +34,10 @@ Prefer to do it by hand? Put the shim in front of a server yourself:
   "args": ["wrap", "--server-name", "filesystem", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem"] } } }
 ```
 
-> **Transport scope:** v0 captures **stdio** servers only - that is what `wrap`
-> shims today. Streamable HTTP capture is the v0.2 flagship (`P1-9` in the ledger).
+> **Transport scope:** v0 captures **stdio** servers (via `wrap -- <command>`) and
+> **Streamable HTTP** servers (via `mcpflight wrap --url <upstream> --listen
+> 127.0.0.1:8765` — point your client's URL at the listen address). See
+> `docs/plans/V0_2_PLAN.md` (P1-9, D-035).
 
 ## Why
 
@@ -54,7 +56,8 @@ with a terminal-native UI. It never sends your prompts or tool results anywhere.
 
 | Command | What |
 |---|---|
-| `mcpflight wrap [--server-name N] -- <server command>` | Transparent per-server capture shim |
+| `mcpflight wrap [--server-name N] -- <server command>` | Transparent per-server capture shim (stdio) |
+| `mcpflight wrap --url <upstream> [--listen 127.0.0.1:8765]` | HTTP capture proxy for Streamable HTTP servers (records into the same store) |
 | `mcpflight init [--config <path>] [--dry-run]` | Wrap this host's stdio MCP servers in place (backs up configs) |
 | `mcpflight stats [session]` | p50/p95 latency, error rate, context tax |
 | `mcpflight tui [session]` | Live multi-session timeline in the terminal |

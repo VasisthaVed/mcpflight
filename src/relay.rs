@@ -338,7 +338,7 @@ fn manifest_snapshot(
 /// How the writer stopped: channel closed after a normal EOF, or the
 /// shutdown flag fired (Ctrl-C).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WriterExit {
+pub(crate) enum WriterExit {
     Eof,
     Interrupted,
 }
@@ -353,7 +353,7 @@ const BATCH_MAX: usize = 256;
 /// It polls the shutdown flag between batches (`recv_timeout`, not `recv`), so
 /// a Ctrl-C drains what is queued, commits it, marks the session ended, and
 /// persists the drop counter before the process exits (ARCHITECTURE §2.5).
-fn writer_loop(
+pub(crate) fn writer_loop(
     rx: Receiver<RecItem>,
     mut recorder: Recorder,
     shutdown: Arc<AtomicBool>,

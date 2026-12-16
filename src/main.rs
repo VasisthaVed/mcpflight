@@ -38,6 +38,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Capture traffic for one MCP server (per-server shim in host config).
+    /// With --url, run as an HTTP capture proxy instead of a stdio shim.
     Wrap {
         /// Label for this server in stats/TUI (default: guessed from command).
         #[arg(long)]
@@ -45,8 +46,16 @@ enum Commands {
         /// Payload capture policy: off | redacted | full (default: redacted).
         #[arg(long, default_value = "redacted")]
         capture_content: String,
+        /// Upstream Streamable HTTP endpoint to proxy to (http or https).
+        /// Point your client's MCP URL at --listen instead. Cannot combine
+        /// with a server command.
+        #[arg(long, conflicts_with = "command")]
+        url: Option<String>,
+        /// Loopback address the HTTP proxy listens on.
+        #[arg(long, default_value = "127.0.0.1:8765")]
+        listen: String,
         /// The MCP server command to wrap, after `--`.
-        #[arg(required = true, trailing_var_arg = true)]
+        #[arg(required_unless_present = "url", trailing_var_arg = true)]
         command: Vec<String>,
     },
     /// Put the wrap shim in front of this host's MCP servers (backs up configs).
@@ -212,6 +221,8 @@ fn otlp_span_count(payload: &serde_json::Value) -> usize {
 fn cmd_wrap(
     server_name: Option<String>,
     capture_content: &str,
+    url: Option<&str>,
+    listen: &str,
     command: &[String],
 ) -> Result<ExitCode> {
     let Some(policy) = RedactPolicy::parse(capture_content) else {
@@ -220,6 +231,10 @@ fn cmd_wrap(
         );
         return Ok(ExitCode::from(2));
     };
+    if url.is_some() && !command.is_empty() {
+        eprintln!("mcpflight wrap: --url cannot be combined with a server command");
+        return Ok(ExitCode::from(2));
+    }
     // Keyed manifest hashes (D-033): a failure here degrades to unkeyed
     // hashing instead of blocking capture.
     let manifest_key = match config::load_or_create_key() {
@@ -231,14 +246,15 @@ fn cmd_wrap(
             None
         }
     };
-    let code = wrap(
-        &WrapOptions {
-            server_name,
-            policy,
-            manifest_key,
-        },
-        command,
-    )?;
+    let opts = WrapOptions {
+        server_name,
+        policy,
+        manifest_key,
+    };
+    let code = match url {
+        Some(u) => mcpflight::http::wrap_http(&opts, u, listen)?,
+        None => wrap(&opts, command)?,
+    };
     Ok(ExitCode::from(code.clamp(0, 255) as u8))
 }
 
@@ -644,8 +660,16 @@ fn main() -> ExitCode {
         Commands::Wrap {
             server_name,
             capture_content,
+            url,
+            listen,
             command,
-        } => cmd_wrap(server_name.clone(), capture_content, command),
+        } => cmd_wrap(
+            server_name.clone(),
+            capture_content,
+            url.as_deref(),
+            listen,
+            command,
+        ),
         Commands::Init {
             config,
             dry_run,
