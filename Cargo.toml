@@ -25,6 +25,12 @@ tiktoken-rs = "0.12"
 criterion = "0.5"
 proptest = "1"
 
+[features]
+# Test fixture only: enables the fake-server bin and the e2e tests that spawn it.
+# Never enabled for published/installed builds, so `cargo install mcpflight`
+# installs exactly one binary.
+dev-fixture = []
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -43,6 +49,15 @@ path = "src/main.rs"
 [[bin]]
 name = "fake-server"
 path = "src/bin/fake_server.rs"
+required-features = ["dev-fixture"]
+
+[[test]]
+name = "e2e_wrap"
+required-features = ["dev-fixture"]
+
+[[test]]
+name = "replay_gates"
+required-features = ["dev-fixture"]
 
 [[bench]]
 name = "store_insert"

@@ -87,7 +87,7 @@ items:
   P3-7: { phase: 3, title: "Verify policy v2: allowlist AND readOnlyHint AND !destructiveHint, --only, tools/list drift mode", status: PROPOSED, evidence: "research 07 Q5" }
 
   # ---- Council review 2026-12-16 (docs/plans/COUNCIL_PLAN.md) - PROPOSED, not approved ----
-  P0-7: { phase: 0, title: "Publish only the mcpflight binary (fake-server dev-only)", status: PROPOSED, evidence: "council A8; Cargo.toml declares both bins" }
+  P0-7: { phase: 0, title: "Publish only the mcpflight binary (fake-server dev-only)", status: TESTED, evidence: "2026-12-16: dev-fixture feature gates the fake-server bin and the two e2e test targets; CI/docs updated. Plain cargo build after deleting the stale exe yields only mcpflight.exe; cargo test --features dev-fixture 80 passed (76 lib + main 1 + e2e 2 + replay_gates 1); fmt 0, clippy 0. Second-pass review pending." }
   F-15: { phase: 7, title: "Overclaim fixes: main.rs 'Live multi-session timeline' + getting-started wording until TUI tails", status: TESTED, evidence: "2026-12-16: main.rs Tui doc + getting-started line now say timeline viewer (static snapshot at launch); fmt 0, clippy 0, cargo test 80 passed (76 lib + main 1 + e2e 2 + replay_gates 1). Second-pass review pending." }
   P2-9: { phase: 2, title: "Live TUI loop: follow-tail, Enter detail pane, y copy, ? help, error/tool filters", status: PROPOSED, evidence: "council A2 (2:1 on the 2-week question)" }
   P1-8: { phase: 1, title: "mcpflight init: detect Claude Code/Cursor/Codex configs, wrap with backup + --dry-run", status: PROPOSED, evidence: "council A6" }

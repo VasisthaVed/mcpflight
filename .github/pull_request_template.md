@@ -14,10 +14,10 @@
 <!-- Paste real output, not a paraphrase. See docs/engineering/CODING_TRAIL.md. -->
 
 ```
-$ cargo test
+$ cargo test --features dev-fixture
 <output summary + counts>
 
-$ cargo clippy --all-targets -- -D warnings
+$ cargo clippy --all-targets --features dev-fixture -- -D warnings
 exit code: <0>
 
 $ cargo fmt --check

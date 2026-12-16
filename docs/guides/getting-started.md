@@ -107,5 +107,5 @@ Or run the end-to-end test, which wraps the fake server and exercises
 capture → stats → replay:
 
 ```sh
-cargo test
+cargo test --features dev-fixture
 ```

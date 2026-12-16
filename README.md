@@ -52,7 +52,7 @@ mcpflight stats    # latency, error rates, context tax across all captured sessi
 mcpflight tui      # timeline viewer, per server / per tool
 ```
 
-> End-to-end today: `cargo test` wraps the bundled `fake-server` fixture and
+> End-to-end today: `cargo test --features dev-fixture` wraps the bundled `fake-server` fixture and
 > exercises capture → stats (context tax) → mock replay.
 
 ## Commands
@@ -112,9 +112,9 @@ Execution plan: [`docs/plans/PLAN.md`](docs/plans/PLAN.md)
 ## Development
 
 ```sh
-cargo test                                   # tests
+cargo test --features dev-fixture             # tests
 cargo fmt --check                            # formatting
-cargo clippy --all-targets -- -D warnings    # lint (CI denies warnings)
+cargo clippy --all-targets --features dev-fixture -- -D warnings    # lint (CI denies warnings)
 cargo run --bin fake-server                  # MCP fixture server on stdio
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | cargo run --bin fake-server
 ```
