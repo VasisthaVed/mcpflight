@@ -73,6 +73,10 @@ required-features = ["dev-fixture"]
 name = "replay_gates"
 required-features = ["dev-fixture"]
 
+[[test]]
+name = "http_proxy"
+required-features = ["dev-fixture"]
+
 [[bench]]
 name = "store_insert"
 harness = false

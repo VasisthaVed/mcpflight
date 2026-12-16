@@ -242,7 +242,9 @@ fn is_forwardable_header(name: &str) -> bool {
         "te",
         "trailer",
         "proxy-authorization",
+        "proxy-authenticate",
         "proxy-connection",
+        "upgrade",
     ]
     .iter()
     .any(|h| name.eq_ignore_ascii_case(h))
@@ -453,9 +455,24 @@ fn split_first_line(line: &str) -> Option<(String, String, String)> {
     ))
 }
 
+/// Refuse a non-loopback `--listen` address: the proxy forwards an (often
+/// authenticated) MCP connection and must not be reachable from the network
+/// (local-first, same stance as the OTLP endpoint, F-19).
+fn ensure_loopback(listen: &str) -> Result<()> {
+    let addrs: Vec<_> = listen.to_socket_addrs()?.collect();
+    if addrs.is_empty() || !addrs.iter().all(|a| a.ip().is_loopback()) {
+        return Err(format!(
+            "--listen '{listen}' is not loopback: the capture proxy only listens on this machine (e.g. 127.0.0.1:8765)"
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Run the HTTP capture proxy end-to-end. Returns a process exit code
 /// (130 on Ctrl-C, mirroring stdio `wrap`).
 pub fn wrap_http(opts: &WrapOptions, upstream: &str, listen: &str) -> Result<i32> {
+    ensure_loopback(listen)?;
     let up = parse_upstream(upstream)?;
     let sessions = crate::config::ensure_sessions_dir()?;
     let started = now_us();
@@ -557,6 +574,14 @@ mod tests {
 
         assert!(parse_upstream("ftp://x").is_err());
         assert!(parse_upstream("example.com").is_err());
+    }
+
+    #[test]
+    fn listen_address_must_be_loopback() {
+        assert!(ensure_loopback("127.0.0.1:0").is_ok());
+        assert!(ensure_loopback("[::1]:0").is_ok());
+        assert!(ensure_loopback("0.0.0.0:8765").is_err());
+        assert!(ensure_loopback("192.168.1.5:8765").is_err());
     }
 
     #[test]
