@@ -588,23 +588,22 @@ Status: `PROPOSED | ACCEPTED | SUPERSEDED`
 - **Date**: 2026-12-16
 - **Context**: D-026 deferred the live tail and detail pane because live tail meant
   re-reading stores while a capture writes them, and interactive behavior was
-  manual-only coverage. The council review (\docs/plans/COUNCIL_PLAN.md\ A2) made
+  manual-only coverage. The council review (`docs/plans/COUNCIL_PLAN.md` A2) made
   the live loop the one headline feature for v0.1: a terminal-native viewer that
   does not follow a running session is not the claimed differentiator.
 - **Options**:
   - Keep the static viewer and demote it in the README (council's fallback).
   - Poll each open store for rows past a per-session rowid cursor (chosen).
-  - File watching via \
-otify\: extra dependency, and WAL commits are not
+  - File watching via a `notify` crate: extra dependency, and WAL commits are not
     reliably visible as file events across platforms.
-- **Decision**: \	ui\ keeps one read-only store handle per session (D-023) and
-  polls every 250 ms with \Store::load_frames_after(session_id, last_rowid)\
+- **Decision**: `tui` keeps one read-only store handle per session (D-023) and
+  polls every 250 ms with `Store::load_frames_after(session_id, last_rowid)`
   (row ids are monotonic within a per-session file, D-014). A session that has
   ended is drained once more and then stops polling. The view gains a selection
-  independent of scrolling (follow mode until the user moves, \G\ re-follows),
+  independent of scrolling (follow mode until the user moves, `G` re-follows),
   an Enter detail pane showing the pretty-printed frame plus its paired
-  request/response (paired by \equest_id\ within one store), \\/\	\ toggle
-  filters, a \?\ help overlay, and \y\ to copy the selected frame via OSC 52.
+  request/response (paired by `request_id` within one store), `e`/`t` toggle
+  filters, a `?` help overlay, and `y` to copy the selected frame via OSC 52.
 - **Consequences**: New frames appear within a quarter second while an agent
   works. Polling is bounded by open session count and only reads committed rows;
   a half-written store can only delay frames, never break the view (errors are

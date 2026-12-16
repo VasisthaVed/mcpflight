@@ -102,7 +102,7 @@ hints — treat `--live` like running the calls yourself.
 ## Try without a real server
 
 ```sh
-cargo run --bin fake-server   # fixture MCP server (echo tool) on stdio
+cargo run --bin fake-server --features dev-fixture   # fixture MCP server (echo tool) on stdio
 ```
 
 Or run the end-to-end test, which wraps the fake server and exercises

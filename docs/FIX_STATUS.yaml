@@ -4,10 +4,10 @@
 # and in the commit body. See docs/engineering/CODING_TRAIL.md.
 # This file is the single source of truth for task state.
 # Second-pass review: round 1 FAIL (doc overclaims) -> fixes -> round 2 PASS (2026-12-14).
-# 2026-12-15 review: hardening items F-01..F-11 added and verified (fmt 0, clippy 0, 76 tests);
-# P3-2 implemented. Every TESTED item still awaits its commit for VERIFIED.
-# TESTED = reviewer re-ran the gates (fmt 0, clippy 0, 76 tests) and cleared blockers.
-# VERIFIED additionally requires the commit to land (pending user's git identity).
+# 2026-12-15 review: hardening items F-01..F-11 added and verified (fmt 0, clippy 0, 76 tests).
+# 2026-12-16: v0.1.0 shipped (crates.io + GitHub release, CI green on 3 OSes);
+# TESTED = reviewer re-ran the gates and cleared blockers (91 lib tests at last full run).
+# VERIFIED additionally requires the commit to land; git identity is configured.
 
 meta:
   project: mcpflight (D-013; folder codename mcp-lens until P0-1 rename)
@@ -73,7 +73,7 @@ items:
   F-07: { phase: 7, title: "Shutdown: SIGINT drain/commit + surface dropped-record counter in sessions/stats", status: VERIFIED, evidence: "2026-12-15: ctrlc flag, recv_timeout writer drain/finish, detached stdin pump, persisted sessions.dropped_records with migration, shown in sessions/stats/TUI (D-024); reviewer re-ran fmt 0, clippy 0, cargo test 71 passed (67 lib + main 1 + e2e 2 + replay_gates 1). Real console Ctrl-C is manual-only. Commit 781795d landed." }
   F-08: { phase: 7, title: "Process-tree termination on timeout (Job Object on Windows)", status: VERIFIED, evidence: "2026-12-15: src/tree.rs ProcessTree (Job Object KILL_ON_JOB_CLOSE on Windows, process group+SIGKILL on Unix), wired into wrap (D-025); reviewer re-ran fmt 0, clippy 0, cargo test 73 passed (69 lib + main 1 + e2e 2 + replay_gates 1); real grandchild-kill test ran, not skipped. Commit 781795d landed." }
   F-09: { phase: 7, title: "Docs/ledger reconciliation: README live-TUI claim, P3 gates, byte-faithful recording wording, stale CHANGELOG, ARCHITECTURE vs code", status: VERIFIED, evidence: "2026-12-15: README timeline wording + audit row, frame doc corrected, getting-started replay sentence fixed, CHANGELOG stale lines + Fixed section, ARCHITECTURE 2.8 marked planned, P5-3 deviation in PLAN, D-026 recorded; fmt --check 0. Commit 781795d landed." }
-  F-10: { phase: 7, title: "Acceptance gaps: P1-6 JSONL round-trip test + P2-6 golden multi-server context-tax test", status: VERIFIED, evidence: "2026-12-15: export round-trip re-parses every stored frame; golden context tax alpha=114 beta=96 fleet=210 o200k_base tokens; reviewer re-ran fmt 0, clippy 0, cargo test 75 passed (71 lib + main 1 + e2e 2 + replay_gates 1). Commit 781795d landed." }
+  F-10: { phase: 7, title: "Acceptance gaps: P1-6 JSONL round-trip test + P2-6 golden multi-server context-tax test", status: VERIFIED, evidence: "2026-12-15: export round-trip re-parses every stored frame; golden context tax alpha=114 beta=96 fleet=210 o200k_base tokens (superseded by P2-7 method v2: beta=97 fleet=211); reviewer re-ran fmt 0, clippy 0, cargo test 75 passed (71 lib + main 1 + e2e 2 + replay_gates 1). Commit 781795d landed." }
   F-11: { phase: 7, title: "Acceptance gaps: P1-4 proptest pairing invariants + P1-3 10k-frame store bench", status: VERIFIED, evidence: "2026-12-15: proptest 1.12 pairing invariants (64 cases), criterion bench store_insert/recorder_10k_frames mean 245.7 ms (< 1 s acceptance, reviewer re-ran); fmt 0, clippy 0, cargo test 76 passed (72 lib + main 1 + e2e 2 + replay_gates 1). Commit 781795d landed." }
   F-12: { phase: 7, title: "Research: Phase 2 + Phase 3 directions (stats/TUI/context tax, replay/verify)", status: VERIFIED, evidence: "2026-12-15: docs/research/07-phase2-3-directions.md (6 questions, cited; UNVERIFIED items marked inline); spot-checked mcpcassette.dev/replay and OTel MCP metrics.yaml citations resolve; REFERENCES.md updated. Commit 42f5921 landed." }
 

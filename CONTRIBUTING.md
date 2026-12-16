@@ -24,7 +24,7 @@ cargo build
 cargo test --features dev-fixture # unit + integration tests
 cargo fmt --check               # formatting (run `cargo fmt` to fix)
 cargo clippy --all-targets --features dev-fixture -- -D warnings
-cargo run --bin fake-server     # tiny MCP server fixture for manual checks
+cargo run --bin fake-server --features dev-fixture     # tiny MCP server fixture for manual checks
 cargo run -- --help             # CLI surface
 ```
 
