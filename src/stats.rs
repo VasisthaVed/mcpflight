@@ -155,6 +155,310 @@ pub struct ContextTax {
     pub tools: Vec<ToolCost>,
 }
 
+/// Where the context tax goes, summed across tools (diagnostic split; the
+/// parts may not sum exactly to the headline because tokenizers merge across
+/// boundaries).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TaxBreakdown {
+    pub names_est_tokens: usize,
+    pub descriptions_est_tokens: usize,
+    pub schema_est_tokens: usize,
+    /// JSON structure around the parts.
+    pub structure_est_tokens: usize,
+    pub total_est_tokens: usize,
+}
+
+/// A virtual, non-destructive optimization of the tool definitions.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TaxAdvice {
+    /// Stable rule id.
+    pub rule: String,
+    /// Estimated tokens saved, same tokenizer as the headline.
+    pub saved_est_tokens: i64,
+    /// What the rule does and how far to trust the number.
+    pub note: String,
+}
+
+/// Manifest growth between two sessions (latest snapshot of each).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TaxDiff {
+    pub previous_uid: String,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    /// (tool, token delta) for changed definitions; positive = grew.
+    pub changed: Vec<(String, i64)>,
+    pub total_delta_tokens: i64,
+}
+
+/// Split the latest manifest's tax into names, descriptions, schema and
+/// structure. `None` when the session has no manifest.
+pub fn context_tax_breakdown(manifest: &ManifestRow, tokenizer: Tokenizer) -> Option<TaxBreakdown> {
+    let tools: Vec<Value> = serde_json::from_str(&manifest.canonical).ok()?;
+    let (mut names, mut descriptions, mut schemas) = (String::new(), String::new(), String::new());
+    for tool in &tools {
+        if let Some(name) = tool.get("name").and_then(Value::as_str) {
+            names.push_str(name);
+            names.push(' ');
+        }
+        if let Some(description) = tool.get("description").and_then(Value::as_str) {
+            descriptions.push_str(description);
+            descriptions.push(' ');
+        }
+        if let Some(schema) = tool.get("inputSchema") {
+            schemas.push_str(&schema.to_string());
+        }
+    }
+    let total = tokenizer.count(&manifest.canonical);
+    let names = tokenizer.count(&names);
+    let descriptions = tokenizer.count(&descriptions);
+    let schema = tokenizer.count(&schemas);
+    Some(TaxBreakdown {
+        names_est_tokens: names,
+        descriptions_est_tokens: descriptions,
+        schema_est_tokens: schema,
+        structure_est_tokens: total.saturating_sub(names + descriptions + schema),
+        total_est_tokens: total,
+    })
+}
+
+/// Recursively drop JSON Schema metadata a model cannot act on
+/// (`$schema`, per-property `title`, `examples`).
+fn strip_schema_metadata(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.remove("$schema");
+            map.remove("title");
+            map.remove("examples");
+            for child in map.values_mut() {
+                strip_schema_metadata(child);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_schema_metadata),
+        _ => {}
+    }
+}
+
+/// `anyOf: [X, {"type":"null"}], default: null` -> `X` as an optional
+/// property (just leave it out of `required`).
+fn flatten_nullable_unions(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            let flattened = match map.get("anyOf") {
+                Some(Value::Array(branches)) => {
+                    let non_null: Vec<Value> = branches
+                        .iter()
+                        .filter(|b| b.get("type").and_then(Value::as_str) != Some("null"))
+                        .cloned()
+                        .collect();
+                    if non_null.len() == 1 && non_null.len() != branches.len() {
+                        Some(non_null[0].clone())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(Value::Object(inner)) = flattened {
+                map.remove("anyOf");
+                if map.get("default").is_some_and(Value::is_null) {
+                    map.remove("default");
+                }
+                for (key, value) in inner {
+                    map.entry(key).or_insert(value);
+                }
+            }
+            for child in map.values_mut() {
+                flatten_nullable_unions(child);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(flatten_nullable_unions),
+        _ => {}
+    }
+}
+
+/// Cut every description to its first sentence (160 chars max).
+fn trim_descriptions(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(description)) = map.get_mut("description") {
+                let first = description
+                    .split_inclusive(['.', '!', '?'])
+                    .next()
+                    .unwrap_or(description.as_str())
+                    .trim()
+                    .chars()
+                    .take(160)
+                    .collect::<String>();
+                if first.len() < description.len() {
+                    *description = first;
+                }
+            }
+            for child in map.values_mut() {
+                trim_descriptions(child);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(trim_descriptions),
+        _ => {}
+    }
+}
+
+fn collect_fragments(value: &Value, out: &mut HashMap<String, usize>) {
+    match value {
+        Value::Object(_) => {
+            *out.entry(value.to_string()).or_default() += 1;
+            if let Value::Object(map) = value {
+                for child in map.values() {
+                    collect_fragments(child, out);
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| collect_fragments(item, out)),
+        _ => {}
+    }
+}
+
+/// Estimate savings from the standard, evidence-backed optimizations.
+///
+/// Every rule is virtual: the manifest is transformed in memory and
+/// re-tokenized, nothing on disk changes. Numbers are estimates under the
+/// same tokenizer as the headline, not billing-exact claims.
+pub fn context_tax_advice(manifest: &ManifestRow, tokenizer: Tokenizer) -> Vec<TaxAdvice> {
+    let Ok(tools) = serde_json::from_str::<Vec<Value>>(&manifest.canonical) else {
+        return Vec::new();
+    };
+    let baseline = tokenizer.count(&manifest.canonical) as i64;
+    let measure = |value: &Value| tokenizer.count(&value.to_string()) as i64;
+    let mut advice = Vec::new();
+
+    let mut stripped = Value::Array(tools.clone());
+    strip_schema_metadata(&mut stripped);
+    let after_meta = measure(&stripped);
+    if baseline > after_meta {
+        advice.push(TaxAdvice {
+            rule: "strip-schema-metadata".into(),
+            saved_est_tokens: baseline - after_meta,
+            note: "$schema, per-property title and examples - metadata the model cannot act on"
+                .into(),
+        });
+    }
+
+    let mut flattened = stripped.clone();
+    flatten_nullable_unions(&mut flattened);
+    let after_flat = measure(&flattened);
+    if after_meta > after_flat {
+        advice.push(TaxAdvice {
+            rule: "flatten-nullable-unions".into(),
+            saved_est_tokens: after_meta - after_flat,
+            note: "anyOf[T, null] + default:null -> plain optional property".into(),
+        });
+    }
+
+    let mut fragments: HashMap<String, usize> = HashMap::new();
+    collect_fragments(&Value::Array(tools.clone()), &mut fragments);
+    let mut fragment_savings = 0i64;
+    let mut fragment_count = 0usize;
+    for (fragment, occurrences) in fragments {
+        if occurrences >= 2 {
+            let tokens = tokenizer.count(&fragment) as i64;
+            if tokens >= 20 {
+                fragment_savings += tokens * (occurrences as i64 - 1);
+                fragment_count += 1;
+            }
+        }
+    }
+    if fragment_savings > 0 {
+        advice.push(TaxAdvice {
+            rule: "dedupe-shared-fragments".into(),
+            saved_est_tokens: fragment_savings,
+            note: format!(
+                "{fragment_count} schema fragment(s) repeat across tools - consolidate via $defs or a shared schema"
+            ),
+        });
+    }
+
+    let mut trimmed = Value::Array(tools.clone());
+    trim_descriptions(&mut trimmed);
+    let after_desc = measure(&trimmed);
+    if baseline > after_desc {
+        advice.push(TaxAdvice {
+            rule: "trim-descriptions".into(),
+            saved_est_tokens: baseline - after_desc,
+            note: "aggressive upper bound - keep the 'when not to call' sentence".into(),
+        });
+    }
+
+    let names_only = tools
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let upfront = tokenizer.count(&names_only) as i64;
+    if baseline > upfront {
+        advice.push(TaxAdvice {
+            rule: "progressive-discovery".into(),
+            saved_est_tokens: baseline - upfront,
+            note: "if the client defers tools (tool search), only names load upfront".into(),
+        });
+    }
+
+    advice.sort_by(|a, b| {
+        b.saved_est_tokens
+            .cmp(&a.saved_est_tokens)
+            .then(a.rule.cmp(&b.rule))
+    });
+    advice
+}
+
+/// Compare the latest manifests of two sessions by tool name.
+pub fn tax_diff(
+    previous: &LoadedSession,
+    current: &LoadedSession,
+    tokenizer: Tokenizer,
+) -> Option<TaxDiff> {
+    let parse = |session: &LoadedSession| -> Option<BTreeMap<String, Value>> {
+        let manifest = session.manifests.last()?;
+        let tools: Vec<Value> = serde_json::from_str(&manifest.canonical).ok()?;
+        Some(
+            tools
+                .into_iter()
+                .filter_map(|t| Some((t.get("name")?.as_str()?.to_string(), t)))
+                .collect(),
+        )
+    };
+    let previous_tools = parse(previous)?;
+    let current_tools = parse(current)?;
+    let (mut added, mut removed, mut changed) = (Vec::new(), Vec::new(), Vec::new());
+    let mut total_delta = 0i64;
+    for (name, tool) in &current_tools {
+        match previous_tools.get(name) {
+            None => {
+                added.push(name.clone());
+                total_delta += tokenizer.count(&tool.to_string()) as i64;
+            }
+            Some(old) if old != tool => {
+                let delta = tokenizer.count(&tool.to_string()) as i64
+                    - tokenizer.count(&old.to_string()) as i64;
+                changed.push((name.clone(), delta));
+                total_delta += delta;
+            }
+            _ => {}
+        }
+    }
+    for (name, tool) in &previous_tools {
+        if !current_tools.contains_key(name) {
+            removed.push(name.clone());
+            total_delta -= tokenizer.count(&tool.to_string()) as i64;
+        }
+    }
+    Some(TaxDiff {
+        previous_uid: previous.session.uid.clone(),
+        added,
+        removed,
+        changed,
+        total_delta_tokens: total_delta,
+    })
+}
+
 /// Which MCP protocol era(s) a capture contains (D-011: both are relayed
 /// untouched, so a capture may legitimately contain both).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1397,6 +1701,78 @@ mod tests {
     }
 
     /// A two-tool manifest used by the tokenizer/marginal/projection tests.
+    fn manifest_with(canonical: &str) -> ManifestRow {
+        ManifestRow {
+            rowid: 1,
+            session_id: 1,
+            ts_us: 0,
+            hash: "h".into(),
+            canonical: canonical.into(),
+            est_tokens: 1,
+        }
+    }
+
+    fn session_with_manifest(canonical: &str) -> LoadedSession {
+        LoadedSession {
+            path: "x.db".into(),
+            session: session(),
+            frames: vec![],
+            manifests: vec![manifest_with(canonical)],
+        }
+    }
+
+    #[test]
+    fn tax_breakdown_splits_components() {
+        let manifest = manifest_with(
+            r#"[{"name":"echo","description":"Echo text back.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}]"#,
+        );
+        let breakdown = context_tax_breakdown(&manifest, Tokenizer::O200k).unwrap();
+        assert!(breakdown.names_est_tokens > 0);
+        assert!(breakdown.descriptions_est_tokens > 0);
+        assert!(breakdown.schema_est_tokens > 0);
+        assert_eq!(
+            breakdown.total_est_tokens,
+            Tokenizer::O200k.count(&manifest.canonical)
+        );
+    }
+
+    #[test]
+    fn tax_advice_finds_metadata_fragments_and_discovery() {
+        // $schema/title/examples are removable, the same property schema
+        // repeats across both tools, and the long description has a
+        // cuttable second sentence.
+        let tool = r#"{"name":"a","description":"Do a thing. This second sentence is cuttable and talks about details the model does not need every turn.","inputSchema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"owner":{"title":"Owner","type":"string","examples":["alice"]}}}}"#;
+        let tool2 = tool.replace("\"name\":\"a\"", "\"name\":\"b\"");
+        let manifest = manifest_with(&format!("[{tool},{tool2}]"));
+        let advice = context_tax_advice(&manifest, Tokenizer::O200k);
+        let rules: Vec<&str> = advice.iter().map(|a| a.rule.as_str()).collect();
+        assert!(rules.contains(&"strip-schema-metadata"), "{rules:?}");
+        assert!(rules.contains(&"dedupe-shared-fragments"), "{rules:?}");
+        assert!(rules.contains(&"progressive-discovery"), "{rules:?}");
+        for tip in &advice {
+            assert!(tip.saved_est_tokens > 0, "{tip:?}");
+        }
+    }
+
+    #[test]
+    fn tax_diff_reports_added_removed_changed() {
+        let previous =
+            session_with_manifest(r#"[{"name":"echo","description":"old"},{"name":"gone"}]"#);
+        let current = session_with_manifest(
+            r#"[{"name":"echo","description":"a much longer description than before, with extra words"},{"name":"fresh"}]"#,
+        );
+        let diff = tax_diff(&previous, &current, Tokenizer::O200k).unwrap();
+        assert_eq!(diff.added, vec!["fresh"]);
+        assert_eq!(diff.removed, vec!["gone"]);
+        assert_eq!(diff.changed.len(), 1);
+        assert_eq!(diff.changed[0].0, "echo");
+        assert!(
+            diff.changed[0].1 > 0,
+            "longer description grew: {:?}",
+            diff.changed[0]
+        );
+    }
+
     fn sample_manifest() -> ManifestRow {
         ManifestRow {
             rowid: 1,

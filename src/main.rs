@@ -18,7 +18,8 @@ use mcpflight::relay::{WrapOptions, wrap};
 use mcpflight::replay::serve_mock_with;
 use mcpflight::rules::audit_session;
 use mcpflight::stats::{
-    Projection, Tokenizer, estimator_label, format_stats_text, load_sessions, resolve_sessions,
+    Projection, Tokenizer, context_tax_advice, context_tax_breakdown, estimator_label,
+    format_stats_text, load_sessions, resolve_sessions, tax_diff,
 };
 use mcpflight::store::Result;
 use mcpflight::verify::{VerifyOptions, verify_live};
@@ -85,6 +86,15 @@ enum Commands {
         /// Tool projection for context-tax estimates: anthropic | raw.
         #[arg(long, default_value = "anthropic")]
         projection: String,
+        /// Context window size for the tax share, e.g. 200k or 1000000.
+        #[arg(long)]
+        window: Option<String>,
+        /// Show the tax breakdown and evidence-backed savings estimates.
+        #[arg(long)]
+        advise: bool,
+        /// Compare against another session's latest manifest (uid or prefix).
+        #[arg(long)]
+        diff: Option<String>,
     },
     /// Multi-session timeline in the terminal (live tail, detail pane, filters).
     Tui {
@@ -279,29 +289,146 @@ fn cmd_wrap(
     Ok(ExitCode::from(code.clamp(0, 255) as u8))
 }
 
+/// Parse a token count like `200000`, `200k` or `1m`.
+fn parse_token_count(text: &str) -> Result<usize> {
+    let text = text.trim().to_lowercase();
+    let (number, scale) = if let Some(rest) = text.strip_suffix('m') {
+        (rest, 1_000_000)
+    } else if let Some(rest) = text.strip_suffix('k') {
+        (rest, 1_000)
+    } else {
+        (text.as_str(), 1)
+    };
+    number
+        .parse::<f64>()
+        .ok()
+        .filter(|n| *n > 0.0)
+        .map(|n| (n * scale as f64) as usize)
+        .ok_or_else(|| {
+            format!("invalid token count '{text}' (expected e.g. 200000, 200k, 1m)").into()
+        })
+}
+
 fn cmd_stats(
     query: Option<&str>,
     json: bool,
     tokenizer: &str,
     projection: &str,
+    window: Option<&str>,
+    advise: bool,
+    diff: Option<&str>,
 ) -> Result<ExitCode> {
     let tokenizer = Tokenizer::parse(tokenizer)
         .ok_or_else(|| format!("unknown tokenizer '{tokenizer}' (expected o200k|cl100k)"))?;
     let projection = Projection::parse(projection)
         .ok_or_else(|| format!("unknown projection '{projection}' (expected anthropic|raw)"))?;
+    let window = window.map(parse_token_count).transpose()?;
     let sessions = load_resolved(query)?;
     let stats: Vec<_> = sessions
         .iter()
         .map(|s| s.stats_with(tokenizer, projection))
         .collect();
+    let previous = match diff {
+        Some(other) => Some(load_one(other)?),
+        None => None,
+    };
     if json {
-        println!("{}", serde_json::to_string_pretty(&stats)?);
+        if window.is_none() && !advise && previous.is_none() {
+            println!("{}", serde_json::to_string_pretty(&stats)?);
+            return Ok(ExitCode::SUCCESS);
+        }
+        let mut rows = Vec::new();
+        for (session, stat) in sessions.iter().zip(&stats) {
+            let mut row = serde_json::json!({ "stats": stat });
+            if let Some(window) = window {
+                row["window_tokens"] = window.into();
+                row["window_share"] = stat
+                    .context_tax
+                    .as_ref()
+                    .map(|t| t.total_est_tokens as f64 / window as f64)
+                    .into();
+            }
+            if advise && let Some(manifest) = session.manifests.last() {
+                row["tax_breakdown"] =
+                    serde_json::to_value(context_tax_breakdown(manifest, tokenizer))?;
+                row["tax_advice"] = serde_json::to_value(context_tax_advice(manifest, tokenizer))?;
+            }
+            if let Some(previous) = &previous {
+                row["tax_diff"] = serde_json::to_value(tax_diff(previous, session, tokenizer))?;
+            }
+            rows.push(row);
+        }
+        println!("{}", serde_json::to_string_pretty(&rows)?);
     } else {
         let mut fleet_tax = 0usize;
-        for s in &stats {
-            print!("{}", format_stats_text(s));
-            if let Some(tax) = &s.context_tax {
+        for (session, stat) in sessions.iter().zip(&stats) {
+            print!("{}", format_stats_text(stat));
+            if let Some(tax) = &stat.context_tax {
                 fleet_tax += tax.total_est_tokens;
+                if let Some(window) = window {
+                    println!(
+                        "  context window: {} tokens - context tax is {:.1}% of the window",
+                        window,
+                        tax.total_est_tokens as f64 * 100.0 / window as f64
+                    );
+                }
+            }
+            if advise && let Some(manifest) = session.manifests.last() {
+                if let Some(breakdown) = context_tax_breakdown(manifest, tokenizer) {
+                    let share = |part: usize| {
+                        if breakdown.total_est_tokens == 0 {
+                            0.0
+                        } else {
+                            part as f64 * 100.0 / breakdown.total_est_tokens as f64
+                        }
+                    };
+                    println!(
+                        "  tax breakdown: schema {:.0}% ({} tok) descriptions {:.0}% ({}) names {:.0}% ({}) structure {} tok",
+                        share(breakdown.schema_est_tokens),
+                        breakdown.schema_est_tokens,
+                        share(breakdown.descriptions_est_tokens),
+                        breakdown.descriptions_est_tokens,
+                        share(breakdown.names_est_tokens),
+                        breakdown.names_est_tokens,
+                        breakdown.structure_est_tokens
+                    );
+                }
+                let advice = context_tax_advice(manifest, tokenizer);
+                if advice.is_empty() {
+                    println!("  advice: nothing to trim - the tool definitions are already lean");
+                } else {
+                    println!("  advice (estimates, same tokenizer):");
+                    for tip in advice {
+                        println!(
+                            "    {:<24} -{} tokens  {}",
+                            tip.rule, tip.saved_est_tokens, tip.note
+                        );
+                    }
+                }
+            }
+            if let Some(previous) = &previous
+                && let Some(diff) = tax_diff(previous, session, tokenizer)
+            {
+                let signed = |n: i64| format!("{n:+}");
+                println!(
+                    "  vs {}: {} tokens",
+                    diff.previous_uid,
+                    signed(diff.total_delta_tokens)
+                );
+                if !diff.added.is_empty() {
+                    println!("    added:   {}", diff.added.join(", "));
+                }
+                if !diff.removed.is_empty() {
+                    println!("    removed: {}", diff.removed.join(", "));
+                }
+                if !diff.changed.is_empty() {
+                    let changed: Vec<String> = diff
+                        .changed
+                        .iter()
+                        .map(|(name, delta)| format!("{name} ({delta:+})"))
+                        .collect();
+                    println!("    changed: {}", changed.join(", "));
+                }
             }
         }
         if stats.len() > 1 {
@@ -771,7 +898,18 @@ fn main() -> ExitCode {
             json,
             tokenizer,
             projection,
-        } => cmd_stats(session.as_deref(), *json, tokenizer, projection),
+            window,
+            advise,
+            diff,
+        } => cmd_stats(
+            session.as_deref(),
+            *json,
+            tokenizer,
+            projection,
+            window.as_deref(),
+            *advise,
+            diff.as_deref(),
+        ),
         Commands::Tui { session } => {
             let sessions = load_resolved(session.as_deref())?;
             mcpflight::tui::run(sessions)?;
