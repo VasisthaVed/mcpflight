@@ -462,36 +462,70 @@ fn finish(recorder: &mut Recorder, dropped: &AtomicUsize) {
     }
 }
 
+/// Longest line the recorder buffers for one frame. Longer lines are still
+/// forwarded byte-for-byte, but the recorded copy is truncated and marked:
+/// a hostile server must not be able to OOM the wrapper (the relay is the
+/// product, the recorder is a side channel).
+pub const MAX_RECORDED_LINE: usize = 16 * 1024 * 1024;
+
 fn pump<R: BufRead, W: Write>(
     mut input: R,
     mut output: W,
     direction: Direction,
     tx: &SyncSender<RecItem>,
     dropped: &AtomicUsize,
+    record_cap: usize,
 ) {
     let mut line: Vec<u8> = Vec::new();
     loop {
         line.clear();
-        // Raw bytes, not a String: invalid UTF-8 must be forwarded, not end the
-        // relay. `read_until` appends the final line even without a newline.
-        match input.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                // Forward first, unchanged - recording can never stall this.
-                if output.write_all(&line).is_err() {
+        let mut truncated = false;
+        let mut eof = false;
+        // Read one line in chunks: every chunk is forwarded immediately, but
+        // at most `record_cap` bytes are kept for the recorder.
+        loop {
+            let available = match input.fill_buf() {
+                Ok([]) => {
+                    eof = true;
                     break;
                 }
-                let _ = output.flush();
-                // Hand a copy to the recorder; parsing happens on its thread.
-                let item = RecItem {
-                    ts_us: now_us(),
-                    direction,
-                    line: line.clone(),
-                };
-                if tx.try_send(item).is_err() {
-                    dropped.fetch_add(1, Ordering::Relaxed);
-                }
+                Ok(buf) => buf,
+                Err(_) => return,
+            };
+            let (take, newline) = match available.iter().position(|b| *b == b'\n') {
+                Some(i) => (i + 1, true),
+                None => (available.len(), false),
+            };
+            if output.write_all(&available[..take]).is_err() {
+                return;
             }
+            let room = record_cap.saturating_sub(line.len());
+            line.extend_from_slice(&available[..take.min(room)]);
+            if take > room {
+                truncated = true;
+            }
+            input.consume(take);
+            if newline {
+                break;
+            }
+        }
+        if line.is_empty() && eof {
+            break;
+        }
+        let _ = output.flush();
+        if truncated {
+            line.extend_from_slice(b"[TRUNCATED]");
+        }
+        let item = RecItem {
+            ts_us: now_us(),
+            direction,
+            line: line.clone(),
+        };
+        if tx.try_send(item).is_err() {
+            dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        if eof {
+            break;
         }
     }
 }
@@ -566,6 +600,7 @@ pub fn wrap(opts: &WrapOptions, command: &[String]) -> Result<i32> {
             Direction::ClientToServer,
             &tx_c2s,
             &dropped_c2s,
+            MAX_RECORDED_LINE,
         );
         // Dropping child_stdin here signals EOF to the server (half-close).
         client_eof_c2s.store(true, Ordering::SeqCst);
@@ -584,6 +619,7 @@ pub fn wrap(opts: &WrapOptions, command: &[String]) -> Result<i32> {
             Direction::ServerToClient,
             &tx_s2c,
             &dropped_s2c,
+            MAX_RECORDED_LINE,
         );
     });
 
@@ -685,6 +721,28 @@ mod tests {
     }
 
     #[test]
+    fn pump_forwards_whole_line_but_caps_the_recorded_copy() {
+        use std::io::Cursor;
+        let (tx, rx) = sync_channel::<RecItem>(4);
+        let big = format!("{{\"data\":\"{}\"}}\n", "x".repeat(1000));
+        let mut sink: Vec<u8> = Vec::new();
+        let dropped = AtomicUsize::new(0);
+        pump(
+            Cursor::new(big.as_bytes()),
+            &mut sink,
+            Direction::ServerToClient,
+            &tx,
+            &dropped,
+            64,
+        );
+        assert_eq!(sink.len(), big.len(), "forwarding is never truncated");
+        let item = rx.recv().unwrap();
+        assert!(item.line.len() <= 64 + "[TRUNCATED]".len());
+        assert!(item.line.ends_with(b"[TRUNCATED]"), "the cut is marked");
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn pump_forwards_verbatim_and_counts_drops_when_recorder_full() {
         use std::io::Cursor;
         let (tx, rx) = sync_channel::<RecItem>(1);
@@ -702,7 +760,14 @@ mod tests {
         );
         let mut sink: Vec<u8> = Vec::new();
         let dropped = AtomicUsize::new(0);
-        pump(input, &mut sink, Direction::ClientToServer, &tx, &dropped);
+        pump(
+            input,
+            &mut sink,
+            Direction::ClientToServer,
+            &tx,
+            &dropped,
+            MAX_RECORDED_LINE,
+        );
 
         // Forwarding is byte-identical even though recording dropped both.
         assert_eq!(
@@ -728,6 +793,7 @@ mod tests {
             Direction::ServerToClient,
             &tx,
             &dropped,
+            MAX_RECORDED_LINE,
         );
 
         // Byte-identical forwarding, nothing dropped.

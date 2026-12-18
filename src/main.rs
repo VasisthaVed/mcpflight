@@ -558,7 +558,7 @@ fn cmd_prune(older_than: Option<&str>, max_size: Option<&str>, dry_run: bool) ->
 
 fn cmd_query(session: &str, sql: &str, limit: usize, table: bool) -> Result<ExitCode> {
     let loaded = load_one(session)?;
-    let store = mcpflight::store::Store::open_existing(&loaded.path)?;
+    let mut store = mcpflight::store::Store::open_existing(&loaded.path)?;
     let (columns, rows) = store.run_query(sql, limit)?;
     if table {
         let widths: Vec<usize> = columns

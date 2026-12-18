@@ -340,14 +340,37 @@ impl Store {
 
     /// Run a read-only SQL query (the `mcpflight query` escape hatch, P2-11).
     ///
-    /// The store must have been opened read-only (`open_existing`); SQLite
-    /// itself then refuses writes. Returns column names and up to `limit`
-    /// rows as JSON values (blobs decode lossily).
+    /// Read-only is enforced in layers, because each one alone is bypassable:
+    /// the store is opened read-only (SQLite refuses writes to *this* file),
+    /// `query_only` refuses writes to anything else, and a deny-by-default
+    /// authorizer stops the statements that escape both - `ATTACH`,
+    /// `VACUUM INTO`, and `PRAGMA query_only = 0` (SQLite's own docs are
+    /// explicit that the pragma alone is not a boundary).
+    ///
+    /// Returns column names and up to `limit` rows as JSON values (blobs
+    /// decode lossily).
     pub fn run_query(
-        &self,
+        &mut self,
         sql: &str,
         limit: usize,
     ) -> Result<(Vec<String>, Vec<Vec<serde_json::Value>>)> {
+        use rusqlite::hooks::{AuthAction, Authorization};
+
+        self.conn.pragma_update(None, "query_only", true)?;
+        self.conn
+            .authorizer(Some(|ctx: rusqlite::hooks::AuthContext<'_>| {
+                match ctx.action {
+                    // Reads, SELECTs, scalar functions and recursive CTEs are
+                    // all a query legitimately needs.
+                    AuthAction::Select
+                    | AuthAction::Read { .. }
+                    | AuthAction::Function { .. }
+                    | AuthAction::Recursive => Authorization::Allow,
+                    // Everything else - ATTACH, PRAGMA, writes, DDL - denied.
+                    _ => Authorization::Deny,
+                }
+            }))?;
+
         let mut stmt = self.conn.prepare(sql)?;
         let columns: Vec<String> = stmt.column_names().map(str::to_string).collect();
         let mut rows = stmt.query([])?;
@@ -994,7 +1017,7 @@ mod tests {
                 .unwrap();
         }
 
-        let reader = Store::open_existing(&path).unwrap();
+        let mut reader = Store::open_existing(&path).unwrap();
         let (columns, rows) = reader
             .run_query(
                 "SELECT method, COUNT(*) AS n FROM frames GROUP BY method",
@@ -1008,6 +1031,37 @@ mod tests {
 
         // The read-only connection refuses writes at the SQLite level.
         assert!(reader.run_query("DELETE FROM frames", 10).is_err());
+
+        // ... and the authorizer refuses what a read-only handle alone still
+        // allows: ATTACH, VACUUM INTO and turning query_only back off.
+        let outside =
+            std::env::temp_dir().join(format!("mcpflight-query-escape-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&outside);
+        let attach = format!("ATTACH DATABASE '{}' AS outside", outside.display());
+        assert!(
+            reader.run_query(&attach, 10).is_err(),
+            "ATTACH must be denied"
+        );
+        assert!(!outside.exists(), "a denied ATTACH creates no file");
+        let vacuum = format!("VACUUM INTO '{}'", outside.display());
+        assert!(
+            reader.run_query(&vacuum, 10).is_err(),
+            "VACUUM INTO must be denied"
+        );
+        assert!(
+            !outside.exists() || std::fs::metadata(&outside).map(|m| m.len()).unwrap_or(1) == 0,
+            "a denied VACUUM INTO writes no data"
+        );
+        assert!(
+            reader.run_query("PRAGMA query_only = 0", 10).is_err(),
+            "the pragma must not be switched off by the SQL"
+        );
+        assert!(
+            reader
+                .run_query("INSERT INTO frames (session_id) VALUES (1)", 10)
+                .is_err()
+        );
+        let _ = std::fs::remove_file(&outside);
 
         drop(reader);
         for suffix in ["", "-wal", "-shm"] {

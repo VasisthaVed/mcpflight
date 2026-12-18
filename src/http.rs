@@ -362,6 +362,7 @@ fn handle_conn(
     up: &Upstream,
     tx: SyncSender<RecItem>,
     dropped: Arc<AtomicUsize>,
+    port: u16,
 ) {
     let _ = client.set_read_timeout(Some(Duration::from_secs(30)));
     let mut reader = BufReader::new(match client.try_clone() {
@@ -371,6 +372,11 @@ fn handle_conn(
     let Ok(head) = read_head(&mut reader) else {
         return;
     };
+    if !request_headers_allowed(&head, port) {
+        let _ = client
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
     let Some((method, _, _)) = split_first_line(&head.first_line) else {
         return;
     };
@@ -455,10 +461,51 @@ fn split_first_line(line: &str) -> Option<(String, String, String)> {
     ))
 }
 
-/// Refuse a non-loopback `--listen` address: the proxy forwards an (often
-/// authenticated) MCP connection and must not be reachable from the network
-/// (local-first, same stance as the OTLP endpoint, F-19).
-fn ensure_loopback(listen: &str) -> Result<()> {
+/// Most client connections handled at once; beyond this the proxy answers
+/// 503 instead of spawning unbounded threads.
+const MAX_CONNECTIONS: usize = 32;
+
+/// Whether the Host (required) and Origin (when present) headers name this
+/// proxy.
+///
+/// A DNS-rebinding page can reach a loopback listener, but it cannot forge
+/// Host: the browser sends the attacker's hostname. Requiring Host to be one
+/// of our loopback names blocks rebinding (the same defense the MCP Rust SDK
+/// added for CVE-2026-42559). Browser requests also carry an Origin, which
+/// must be our own origin when present; requests without Origin (curl, MCP
+/// clients, agents) pass.
+fn request_headers_allowed(head: &Head, port: u16) -> bool {
+    let Some(host) = head.get("host") else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    if ![
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        format!("[::1]:{port}"),
+    ]
+    .contains(&host)
+    {
+        return false;
+    }
+    match head.get("origin") {
+        None => true,
+        Some(origin) => {
+            let origin = origin.to_ascii_lowercase();
+            [
+                format!("http://127.0.0.1:{port}"),
+                format!("http://localhost:{port}"),
+                format!("http://[::1]:{port}"),
+            ]
+            .contains(&origin)
+        }
+    }
+}
+
+/// Resolve the listen address once, require every result to be loopback, and
+/// bind one of those exact addresses - never re-resolve between the check and
+/// the bind (that gap is a TOCTOU under attacker-controlled DNS).
+fn bind_loopback(listen: &str) -> Result<TcpListener> {
     let addrs: Vec<_> = listen.to_socket_addrs()?.collect();
     if addrs.is_empty() || !addrs.iter().all(|a| a.ip().is_loopback()) {
         return Err(format!(
@@ -466,13 +513,22 @@ fn ensure_loopback(listen: &str) -> Result<()> {
         )
         .into());
     }
-    Ok(())
+    let mut last: Option<io::Error> = None;
+    for addr in addrs {
+        match TcpListener::bind(addr) {
+            Ok(listener) => return Ok(listener),
+            Err(e) => last = Some(e),
+        }
+    }
+    match last {
+        Some(e) => Err(Box::new(e)),
+        None => Err(format!("could not bind --listen '{listen}'").into()),
+    }
 }
 
 /// Run the HTTP capture proxy end-to-end. Returns a process exit code
 /// (130 on Ctrl-C, mirroring stdio `wrap`).
 pub fn wrap_http(opts: &WrapOptions, upstream: &str, listen: &str) -> Result<i32> {
-    ensure_loopback(listen)?;
     let up = parse_upstream(upstream)?;
     let sessions = crate::config::ensure_sessions_dir()?;
     let started = now_us();
@@ -503,21 +559,35 @@ pub fn wrap_http(opts: &WrapOptions, upstream: &str, listen: &str) -> Result<i32
     let writer =
         std::thread::spawn(move || writer_loop(rx, recorder, writer_shutdown, writer_dropped));
 
-    let listener = TcpListener::bind(listen)?;
+    let listener = bind_loopback(listen)?;
     listener.set_nonblocking(true)?;
     let addr = listener.local_addr()?;
     eprintln!(
         "mcpflight wrap: listening on http://{addr} -> {} (session {uid}; Ctrl-C to stop)",
         up.display()
     );
+    let active = Arc::new(AtomicUsize::new(0));
 
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
+                if active.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
+                    let mut stream = stream;
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+                active.fetch_add(1, Ordering::Relaxed);
                 let up = up.clone();
                 let tx = tx.clone();
                 let dropped = dropped.clone();
-                std::thread::spawn(move || handle_conn(stream, &up, tx, dropped));
+                let active = active.clone();
+                let port = addr.port();
+                std::thread::spawn(move || {
+                    handle_conn(stream, &up, tx, dropped, port);
+                    active.fetch_sub(1, Ordering::Relaxed);
+                });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(50));
@@ -578,10 +648,53 @@ mod tests {
 
     #[test]
     fn listen_address_must_be_loopback() {
-        assert!(ensure_loopback("127.0.0.1:0").is_ok());
-        assert!(ensure_loopback("[::1]:0").is_ok());
-        assert!(ensure_loopback("0.0.0.0:8765").is_err());
-        assert!(ensure_loopback("192.168.1.5:8765").is_err());
+        assert!(bind_loopback("127.0.0.1:0").is_ok());
+        assert!(bind_loopback("[::1]:0").is_ok());
+        assert!(bind_loopback("0.0.0.0:8765").is_err());
+        assert!(bind_loopback("192.168.1.5:8765").is_err());
+    }
+
+    #[test]
+    fn host_and_origin_must_name_this_proxy() {
+        let head = |host: Option<&str>, origin: Option<&str>| Head {
+            first_line: "POST /mcp HTTP/1.1".into(),
+            headers: [
+                host.map(|h| ("Host".to_string(), h.to_string())),
+                origin.map(|o| ("Origin".to_string(), o.to_string())),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        };
+        // A DNS-rebinding request arrives with the attacker's Host.
+        assert!(!request_headers_allowed(
+            &head(Some("rebind.attacker.example:8765"), None),
+            8765
+        ));
+        // A cross-origin browser request has our Host but a foreign Origin.
+        assert!(!request_headers_allowed(
+            &head(Some("127.0.0.1:8765"), Some("http://evil.example")),
+            8765
+        ));
+        // A missing Host is rejected.
+        assert!(!request_headers_allowed(&head(None, None), 8765));
+        // Our own names pass, with or without Origin; the port must match.
+        assert!(request_headers_allowed(
+            &head(Some("127.0.0.1:8765"), None),
+            8765
+        ));
+        assert!(request_headers_allowed(
+            &head(Some("localhost:8765"), Some("http://localhost:8765")),
+            8765
+        ));
+        assert!(request_headers_allowed(
+            &head(Some("[::1]:8765"), None),
+            8765
+        ));
+        assert!(!request_headers_allowed(
+            &head(Some("127.0.0.1:9999"), None),
+            8765
+        ));
     }
 
     #[test]

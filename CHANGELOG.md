@@ -6,6 +6,47 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Protocol-currency analysis for both MCP eras: `MethodClass` (data-driven
+  method semantics, extensions stay `Other`), per-capture era detection
+  (`legacy` / `modern` / `mixed`, shown in `stats`), MRTR retries counted as
+  one logical call, `subscriptions/listen` streams excluded from latency
+  percentiles, task-extension chains aggregated by `taskId`, and unknown
+  `resultType` values flagged (missing means `complete`, per spec).
+- Identity metadata is harvested by field presence from `_meta` on any
+  request/result - the stateless 2026-07-28 era has no handshake.
+- `stats --window`, `--advise`, `--diff`: context-tax share of a window,
+  component breakdown plus virtual, re-tokenized savings estimates
+  (metadata strip, nullable-union flattening, shared-fragment dedup,
+  description trim, progressive discovery), and a manifest diff against
+  another session.
+- OTLP export follows the OTel MCP semconv more closely: transport attributes
+  from the real transport, initiator-kind `mcp.client` spans, status omitted
+  on success, `rpc.status_code` + error message on JSON-RPC errors,
+  `traceparent` from `_meta` as the span parent, `gen_ai.prompt.name`, and the
+  `mcp.client.operation.duration` / `mcp.client.session.duration` histograms
+  (posted to `/v1/metrics` by `export --format otlp`).
+- `audit` findings carry OWASP MCP Top 10 tags where the mapping is clear;
+  manifest drift now names what changed per tool; new rules for empty
+  successful results, homoglyph mixed-script text, duplicate tool names,
+  cross-server shadowing, and Unicode tag characters.
+- GitHub Action (`action.yml`), `Dockerfile`, Homebrew formula
+  (`packaging/homebrew`), and a launch-post draft.
+
+### Security
+
+- HTTP capture proxy: Host allowlist and Origin validation (DNS-rebinding
+  defense, T9), single-resolution loopback bind (no TOCTOU), and a cap of 32
+  concurrent connections.
+- stdio relay: recorded frames are capped at 16 MiB (`[TRUNCATED]` marker);
+  forwarding stays unbounded and byte-faithful.
+- `query` is read-only by construction: read-only open + `query_only` +
+  deny-by-default authorizer, so `ATTACH`, `VACUUM INTO` and
+  `PRAGMA query_only = 0` are refused (T10).
+- The manifest key and sessions directory are owner-only (0600/0700 on
+  Unix); older wider key files are tightened on load.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added

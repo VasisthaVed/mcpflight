@@ -11,11 +11,6 @@ use std::time::{Duration, Instant};
 
 use mcpflight::store::Store;
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
-
 fn find_db(home: &Path) -> Option<PathBuf> {
     std::fs::read_dir(home.join("sessions"))
         .ok()?
@@ -94,24 +89,49 @@ fn wrap_url_proxies_and_records_http() {
         .unwrap_or(0);
     let home =
         std::env::temp_dir().join(format!("mcpflight-http-e2e-{}-{nanos}", std::process::id()));
-    let proxy_port = free_port();
-    let mcpflight = env!("CARGO_BIN_EXE_mcpflight");
-    let mut child = Command::new(mcpflight)
-        .env("MCPFLIGHT_HOME", &home)
-        .args([
-            "wrap",
-            "--server-name",
-            "http-e2e",
-            "--url",
-            &format!("http://127.0.0.1:{upstream_port}/mcp"),
-            "--listen",
-            &format!("127.0.0.1:{proxy_port}"),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn mcpflight wrap --url");
+    let mut child;
+    let proxy_port = {
+        // Ask the OS for a port (`:0`) and read the real bound address from
+        // the proxy's stderr - no bind-then-drop race.
+        let mcpflight = env!("CARGO_BIN_EXE_mcpflight");
+        child = Command::new(mcpflight)
+            .env("MCPFLIGHT_HOME", &home)
+            .args([
+                "wrap",
+                "--server-name",
+                "http-e2e",
+                "--url",
+                &format!("http://127.0.0.1:{upstream_port}/mcp"),
+                "--listen",
+                "127.0.0.1:0",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn mcpflight wrap --url");
+        let stderr = child.stderr.take().unwrap();
+        let (port_tx, port_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut lines = BufReader::new(stderr);
+            loop {
+                let mut line = String::new();
+                if lines.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                if let Some(rest) = line.split("http://").nth(1)
+                    && let Some(addr) = rest.split_whitespace().next()
+                    && let Some(port) = addr.rsplit(':').next().and_then(|p| p.parse().ok())
+                {
+                    let _ = port_tx.send(port);
+                }
+                // keep draining so the child never blocks on a full pipe
+            }
+        });
+        port_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("proxy never printed its listen address")
+    };
 
     // Wait until the proxy is listening, then send one JSON-RPC POST.
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -124,7 +144,7 @@ fn wrap_url_proxies_and_records_http() {
     };
     let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
     let request = format!(
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{proxy_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(request.as_bytes()).unwrap();
@@ -139,6 +159,27 @@ fn wrap_url_proxies_and_records_http() {
         "forwarded body expected: {response}"
     );
 
+    // A DNS-rebinding style request (foreign Host) is refused before it is
+    // forwarded or recorded.
+    {
+        let mut hostile = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        let hostile_body = r#"{"jsonrpc":"2.0","id":9,"method":"tools/list","params":{}}"#;
+        let hostile_request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: rebind.attacker.example:{proxy_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{hostile_body}",
+            hostile_body.len()
+        );
+        hostile.write_all(hostile_request.as_bytes()).unwrap();
+        hostile
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut hostile_response = String::new();
+        hostile.read_to_string(&mut hostile_response).unwrap();
+        assert!(
+            hostile_response.starts_with("HTTP/1.1 403"),
+            "a foreign Host must be refused: {hostile_response}"
+        );
+    }
+
     // The upstream really received the request (not a mock answer).
     let forwarded = upstream_thread.join().unwrap();
     assert!(
@@ -146,10 +187,16 @@ fn wrap_url_proxies_and_records_http() {
         "upstream saw: {forwarded}"
     );
 
-    // Both directions landed in the session store.
+    // Both directions landed in the session store - and the refused request
+    // did not.
     let (db, sid) = wait_for_frames(&home, 2);
     let store = Store::open_existing(&db).unwrap();
     let frames = store.load_frames(sid).unwrap();
+    assert_eq!(
+        frames.len(),
+        2,
+        "exactly the forwarded exchange is recorded: {frames:?}"
+    );
     assert!(
         frames
             .iter()
