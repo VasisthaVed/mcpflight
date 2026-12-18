@@ -18,12 +18,39 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Install mcpflight
+    - name: Install mcpflight from GitHub Releases
       shell: bash
+      env:
+        MCPFLIGHT_VERSION: ${{ inputs.version }}
       run: |
-        if ! command -v mcpflight >/dev/null 2>&1; then
-          cargo install mcpflight --version "${{ inputs.version }}" --locked
+        if command -v mcpflight >/dev/null 2>&1; then
+          echo "mcpflight already on PATH"
+          exit 0
         fi
+        case "$(uname -s)" in
+          Linux)                       target=x86_64-unknown-linux-gnu ;;
+          Darwin)                      target=aarch64-apple-darwin ;;
+          MINGW*|MSYS*|CYGWIN*)         target=x86_64-pc-windows-msvc ;;
+          *) echo "::error::unsupported runner OS for prebuilt binaries"; exit 1 ;;
+        esac
+        archive="mcpflight-v${MCPFLIGHT_VERSION}-${target}.tar.gz"
+        base="https://github.com/VasisthaVed/mcpflight/releases/download/v${MCPFLIGHT_VERSION}"
+        mkdir -p "$RUNNER_TEMP/mcpflight"
+        curl -fsSL "$base/$archive" | tar -xz -C "$RUNNER_TEMP/mcpflight"
+        # Verify against the published checksums when the release has them.
+        curl -fsSL "$base/checksums-sha256.txt" -o "$RUNNER_TEMP/checksums.txt"
+        expected=$(grep " $archive\$" "$RUNNER_TEMP/checksums.txt" | awk '{print $1}')
+        if [ -n "$expected" ]; then
+          actual=$(sha256sum "$RUNNER_TEMP/$archive" 2>/dev/null | awk '{print $1}' || true)
+          if [ -z "$actual" ]; then
+            actual=$(curl -fsSL "$base/$archive" | sha256sum | awk '{print $1}')
+          fi
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::checksum mismatch for $archive"
+            exit 1
+          fi
+        fi
+        echo "$RUNNER_TEMP/mcpflight" >> "$GITHUB_PATH"
     - name: Verify the MCP server
       shell: bash
       run: mcpflight verify "${{ inputs.session }}" -- ${{ inputs.server-command }}

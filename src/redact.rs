@@ -393,6 +393,7 @@ pub fn redact_value(value: &Value, key: Option<&[u8]>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn masks_sensitive_keys() {
@@ -539,5 +540,61 @@ mod tests {
             assert_eq!(RedactPolicy::parse(p.as_str()), Some(p));
         }
         assert_eq!(RedactPolicy::parse("bogus"), None);
+    }
+
+    proptest! {
+        /// Redacting twice changes nothing: the placeholder itself must not
+        /// look like a secret.
+        #[test]
+        fn redaction_is_idempotent(text in "\\PC{0,300}") {
+            let once = redact_line(&text, RedactPolicy::Redacted);
+            let twice = redact_line(&once, RedactPolicy::Redacted);
+            prop_assert_eq!(once, twice);
+        }
+
+        /// Redaction rewrites values, never the JSON structure.
+        #[test]
+        fn redaction_keeps_json_valid(
+            key in prop::sample::select(vec![
+                "authorization", "api_key", "password", "token", "cookie", "client_secret",
+            ]),
+            secret in "[A-Za-z0-9]{8,64}",
+        ) {
+            let line = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "params": { "name": "echo", "arguments": { key: secret } }
+            })
+            .to_string();
+            let out = redact_line(&line, RedactPolicy::Redacted);
+            prop_assert!(
+                serde_json::from_str::<Value>(&out).is_ok(),
+                "output must stay valid JSON: {}",
+                out
+            );
+        }
+
+        /// GitHub-token-shaped strings never survive redaction.
+        #[test]
+        fn github_token_shape_never_survives(body in "[A-Za-z0-9]{36}") {
+            let token = format!("ghp_{body}");
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"echo","arguments":{{"text":"{token}"}}}}}}"#
+            );
+            let out = redact_line(&line, RedactPolicy::Redacted);
+            prop_assert!(!out.contains(&token), "secret survived: {}", out);
+        }
+
+        /// `sk-` keys (with a digit or uppercase in the body, as the shape
+        /// rule requires) never survive.
+        #[test]
+        fn sk_key_shape_never_survives(body in "[A-Za-z0-9]{24,48}") {
+            let token = format!("sk-A{body}");
+            let out = redact_line(
+                &format!(r#"{{"text":"{token}"}}"#),
+                RedactPolicy::Redacted,
+            );
+            prop_assert!(!out.contains(&token), "secret survived: {}", out);
+        }
     }
 }

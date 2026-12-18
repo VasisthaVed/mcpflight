@@ -33,6 +33,18 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   cross-server shadowing, and Unicode tag characters.
 - GitHub Action (`action.yml`), `Dockerfile`, Homebrew formula
   (`packaging/homebrew`), and a launch-post draft.
+- The Action now downloads the prebuilt release binary (checksum-verified)
+  instead of `cargo install`; `scripts/install.sh` is a checksum-verified
+  release installer; `packaging/npm` is a thin npm wrapper around the same
+  release artifacts.
+- SSE responses in the HTTP capture proxy are streamed to the client
+  verbatim while complete `data:` events are recorded as they arrive - a
+  long-lived `subscriptions/listen` stream no longer buffers until close.
+- Property tests (proptest) for the frame parser (never panics on hostile
+  bytes; request classification) and for redaction (idempotent, JSON stays
+  valid, known secret shapes never survive); `cargo-fuzz` targets for the
+  same parsers live under `fuzz/` (nightly-only - the proptest suite runs on
+  every CI build).
 
 ### Security
 

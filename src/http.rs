@@ -426,6 +426,15 @@ fn handle_conn(
         return;
     };
     let resp_ct = resp_head.get("content-type").unwrap_or("").to_string();
+    // A Server-Sent-Events response is a long-lived stream: forward it as it
+    // arrives instead of buffering until the server closes.
+    if resp_ct
+        .to_ascii_lowercase()
+        .starts_with("text/event-stream")
+    {
+        stream_sse(&mut client, &mut up_reader, &resp_head, &tx, &dropped);
+        return;
+    }
     let Ok(resp_body) = read_body(&mut up_reader, &resp_head) else {
         return;
     };
@@ -459,6 +468,74 @@ fn split_first_line(line: &str) -> Option<(String, String, String)> {
         parts.next()?.to_string(),
         parts.next()?.to_string(),
     ))
+}
+
+/// Forward a Server-Sent-Events response verbatim while tapping its events.
+///
+/// SSE responses are long-lived by design (`subscriptions/listen`, streaming
+/// tool calls): buffering the whole body would withhold every event until the
+/// server closes - minutes later, or never. Each chunk is written to the
+/// client immediately; complete `data:` lines are parsed for the recorder on
+/// the side. The response head passes through as received (the body bytes are
+/// forwarded unmodified, so its framing headers must be too).
+fn stream_sse(
+    client: &mut TcpStream,
+    upstream: &mut BufReader<BoxedConn>,
+    head: &Head,
+    tx: &SyncSender<RecItem>,
+    dropped: &AtomicUsize,
+) {
+    let mut head_text = format!("{}\r\n", head.first_line);
+    for (name, value) in &head.headers {
+        head_text.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head_text.push_str("\r\n");
+    if client.write_all(head_text.as_bytes()).is_err() || client.flush().is_err() {
+        return;
+    }
+    let mut pending: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = match upstream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        if client.write_all(&chunk[..n]).is_err() || client.flush().is_err() {
+            break; // client went away: closing upstream is the cancellation
+        }
+        pending.extend_from_slice(&chunk[..n]);
+        // Bound the parser buffer even if the stream never emits a newline.
+        if pending.len() > crate::relay::MAX_RECORDED_LINE {
+            pending.clear();
+        }
+        while let Some(end) = pending.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = pending.drain(..=end).collect();
+            tap_sse_line(&line, tx, dropped);
+        }
+    }
+    // A final event may lack its trailing newline.
+    if !pending.is_empty() {
+        tap_sse_line(&pending, tx, dropped);
+    }
+}
+
+/// Record one SSE line's JSON-RPC payload when it is a `data:` line carrying a
+/// JSON object. Comment/keep-alive lines and non-JSON data are ignored.
+fn tap_sse_line(line: &[u8], tx: &SyncSender<RecItem>, dropped: &AtomicUsize) {
+    let text = String::from_utf8_lossy(line);
+    let Some(data) = text.trim_end().strip_prefix("data:") else {
+        return;
+    };
+    let data = data.trim();
+    if data.is_empty() || serde_json::from_str::<serde_json::Value>(data).is_err() {
+        return;
+    }
+    tap(
+        tx,
+        dropped,
+        crate::frame::Direction::ServerToClient,
+        vec![data.as_bytes().to_vec()],
+    );
 }
 
 /// Most client connections handled at once; beyond this the proxy answers

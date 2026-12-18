@@ -301,6 +301,7 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn parse_c2s(line: &str) -> Frame {
         Frame::parse(Direction::ClientToServer, line).expect("frame expected")
@@ -460,5 +461,36 @@ mod tests {
             ResultTypeClass::of(Some("x-vendor/fancy")),
             ResultTypeClass::Unrecognized("x-vendor/fancy".into())
         );
+    }
+
+    proptest! {
+        /// Hostile bytes must never panic the capture path - it records
+        /// everything, including garbage.
+        #[test]
+        fn parse_never_panics_on_arbitrary_bytes(
+            bytes in proptest::collection::vec(any::<u8>(), 0..4096),
+            from_client in any::<bool>(),
+        ) {
+            let direction = if from_client { Direction::ClientToServer } else { Direction::ServerToClient };
+            if let Some(frame) = Frame::parse_bytes(direction, &bytes) {
+                let _ = frame.is_error();
+                let _ = frame.tool_name();
+                prop_assert!(frame.payload_bytes <= bytes.len());
+            }
+        }
+
+        /// Any JSON-RPC request shape is classified as a request and keeps
+        /// its method and id.
+        #[test]
+        fn request_roundtrip_classification(
+            method in "[a-z][a-z0-9/_-]{0,30}",
+            id in 0i64..1_000_000,
+        ) {
+            let line = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}"}}"#);
+            let frame = Frame::parse(Direction::ClientToServer, &line).unwrap();
+            prop_assert_eq!(frame.kind, FrameKind::Request);
+            prop_assert_eq!(frame.method.as_deref(), Some(method.as_str()));
+            prop_assert_eq!(frame.rpc_id, Some(RpcId::Number(id)));
+        }
     }
 }

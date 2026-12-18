@@ -1,0 +1,12 @@
+{
+  "name": "mcpflight",
+  "version": "0.2.0",
+  "description": "Observability for MCP: capture, measure, replay and verify Model Context Protocol traffic",
+  "license": "MIT OR Apache-2.0",
+  "repository": "github:VasisthaVed/mcpflight",
+  "bin": { "mcpflight": "bin.js" },
+  "scripts": { "postinstall": "node install.js" },
+  "files": ["bin.js", "install.js"],
+  "engines": { "node": ">=18" },
+  "os": ["darwin", "linux", "win32"]
+}
