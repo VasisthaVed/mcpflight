@@ -40,6 +40,52 @@ pub enum FrameKind {
     Invalid,
 }
 
+/// Semantic role of a JSON-RPC method.
+///
+/// Analysis must not hardcode one MCP spec revision: both eras are relayed
+/// untouched (D-011) and extensions add methods we have never heard of. The
+/// classification is table-first with prefix fallbacks, and anything unknown
+/// is [`MethodClass::Other`] - preserved and analyzed generically, never
+/// rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MethodClass {
+    /// Handshake / identity: `initialize`, `notifications/initialized`,
+    /// `server/discover`, `ping`.
+    Lifecycle,
+    /// Capability enumeration: any `*/list` endpoint.
+    Discovery,
+    /// A tool/prompt/resource invocation: `tools/call`, `prompts/get`,
+    /// `resources/read`.
+    Invoke,
+    /// A long-lived change-notification stream: `subscriptions/listen`.
+    Listen,
+    /// Task-extension traffic: `tasks/get`, `tasks/update`, `tasks/cancel`.
+    Task,
+    /// Fire-and-forget `notifications/*`.
+    Notify,
+    /// Unknown or extension method.
+    Other,
+}
+
+impl MethodClass {
+    /// Classify a method name. Order matters: the exact table wins over the
+    /// prefix rules, and `notifications/*` is checked before the `*/list`
+    /// suffix so `notifications/resources/list_changed` stays a notification.
+    pub fn of(method: &str) -> MethodClass {
+        match method {
+            "initialize" | "notifications/initialized" | "server/discover" | "ping" => {
+                MethodClass::Lifecycle
+            }
+            "tools/call" | "prompts/get" | "resources/read" => MethodClass::Invoke,
+            "subscriptions/listen" => MethodClass::Listen,
+            m if m.starts_with("tasks/") => MethodClass::Task,
+            m if m.starts_with("notifications/") => MethodClass::Notify,
+            m if m.ends_with("/list") => MethodClass::Discovery,
+            _ => MethodClass::Other,
+        }
+    }
+}
+
 /// JSON-RPC request identifier. IDs are sender-scoped: a response pairs with
 /// the most recent unanswered request carrying the same ID in the opposite
 /// direction (see ARCHITECTURE §2.3).
@@ -341,5 +387,30 @@ mod tests {
     fn object_without_method_or_id_is_invalid() {
         let f = parse_c2s(r#"{"hello":"world"}"#);
         assert_eq!(f.kind, FrameKind::Invalid);
+    }
+
+    #[test]
+    fn method_classes_cover_both_eras_and_extensions() {
+        // Exact table: legacy lifecycle and modern discovery.
+        assert_eq!(MethodClass::of("initialize"), MethodClass::Lifecycle);
+        assert_eq!(MethodClass::of("server/discover"), MethodClass::Lifecycle);
+        assert_eq!(MethodClass::of("tools/call"), MethodClass::Invoke);
+        assert_eq!(MethodClass::of("resources/read"), MethodClass::Invoke);
+        assert_eq!(MethodClass::of("subscriptions/listen"), MethodClass::Listen);
+        // Prefix and suffix rules.
+        assert_eq!(MethodClass::of("tools/list"), MethodClass::Discovery);
+        assert_eq!(MethodClass::of("prompts/list"), MethodClass::Discovery);
+        assert_eq!(MethodClass::of("tasks/get"), MethodClass::Task);
+        assert_eq!(
+            MethodClass::of("notifications/progress"),
+            MethodClass::Notify
+        );
+        // A notification about a list is a notification, not a discovery.
+        assert_eq!(
+            MethodClass::of("notifications/tools/list_changed"),
+            MethodClass::Notify
+        );
+        // Unknown extension methods are preserved, never rejected.
+        assert_eq!(MethodClass::of("x-vendor/do_thing"), MethodClass::Other);
     }
 }

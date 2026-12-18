@@ -241,27 +241,51 @@ impl Recorder {
         Ok(())
     }
 
+    /// Harvest identity metadata from any frame, both protocol eras.
+    ///
+    /// Legacy (2025-11-25 and earlier) carries `clientInfo` in the handshake
+    /// params and `serverInfo`/`protocolVersion` at the top of the handshake
+    /// result. The 2026-07-28 stateless era carries them in `_meta` on every
+    /// request and result - there is no handshake at all - so this is driven
+    /// by field presence, never by method name. First observation wins
+    /// (`WHERE ... IS NULL`); later changes stay visible in the frames.
     fn capture_metadata(&self, frame: &Frame) {
+        const PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+        const CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
+        const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
         let Ok(value) = serde_json::from_str::<Value>(&frame.raw) else {
             return;
         };
-        // Client info from the handshake request (both protocol eras).
         if frame.direction == Direction::ClientToServer
-            && matches!(
-                frame.method.as_deref(),
-                Some("initialize") | Some("server/discover")
-            )
-            && let Some(ci) = value.get("params").and_then(|p| p.get("clientInfo"))
+            && let Some(params) = value.get("params")
         {
-            let _ = self.store.conn().execute(
-                "UPDATE sessions SET client_info = ?1 WHERE id = ?2 AND client_info IS NULL",
-                params![
-                    redact_line_keyed(&ci.to_string(), self.policy, self.manifest_key.as_deref()),
-                    self.session_id
-                ],
-            );
+            let meta = params.get("_meta");
+            if let Some(ci) = meta
+                .and_then(|m| m.get(CLIENT_INFO))
+                .or_else(|| params.get("clientInfo"))
+            {
+                let _ = self.store.conn().execute(
+                    "UPDATE sessions SET client_info = ?1 WHERE id = ?2 AND client_info IS NULL",
+                    params![
+                        redact_line_keyed(
+                            &ci.to_string(),
+                            self.policy,
+                            self.manifest_key.as_deref()
+                        ),
+                        self.session_id
+                    ],
+                );
+            }
+            if let Some(pv) = meta
+                .and_then(|m| m.get(PROTOCOL_VERSION))
+                .and_then(Value::as_str)
+            {
+                let _ = self.store.conn().execute(
+                    "UPDATE sessions SET protocol_version = ?1 WHERE id = ?2 AND protocol_version IS NULL",
+                    params![pv, self.session_id],
+                );
+            }
         }
-        // Server info + protocol version from the handshake response.
         if frame.direction == Direction::ServerToClient
             && let Some(result) = value.get("result")
         {
@@ -271,7 +295,11 @@ impl Recorder {
                     params![pv, self.session_id],
                 );
             }
-            if let Some(si) = result.get("serverInfo") {
+            if let Some(si) = result
+                .get("_meta")
+                .and_then(|m| m.get(SERVER_INFO))
+                .or_else(|| result.get("serverInfo"))
+            {
                 let _ = self.store.conn().execute(
                     "UPDATE sessions SET server_info = ?1 WHERE id = ?2 AND server_info IS NULL",
                     params![

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::frame::MethodClass;
 use crate::store::{FrameRow, ManifestRow, Result, SessionRow, Store};
 
 /// Version of the context-tax counting method. Bump whenever the headline
@@ -154,6 +155,100 @@ pub struct ContextTax {
     pub tools: Vec<ToolCost>,
 }
 
+/// Which MCP protocol era(s) a capture contains (D-011: both are relayed
+/// untouched, so a capture may legitimately contain both).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Era {
+    /// `initialize` handshake / `protocolVersion` in a result (2025-11-25 and earlier).
+    Legacy,
+    /// Per-request `_meta` metadata or `server/discover` (2026-07-28 and later).
+    Modern,
+    /// Both eras observed in one capture (dual-era server or mixed client).
+    Mixed,
+}
+
+impl Era {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Era::Legacy => "legacy",
+            Era::Modern => "modern",
+            Era::Mixed => "mixed",
+        }
+    }
+}
+
+/// Detect the protocol era(s) present in a session from its frames.
+///
+/// Markers are structural, not version-string based, so future revisions in
+/// the same era keep working: a handshake (`initialize`, `params.clientInfo`,
+/// a result `protocolVersion`) is legacy; per-request `_meta` protocol
+/// metadata, `server/discover`, or a result `_meta.serverInfo` is modern.
+/// With no evidence at all the capture is labelled legacy (the pre-2026
+/// default).
+pub fn detect_era(frames: &[FrameRow]) -> Era {
+    fn meta<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+        value
+            .get("params")
+            .and_then(|p| p.get("_meta"))
+            .and_then(|m| m.get(key))
+            .or_else(|| value.get("result")?.get("_meta")?.get(key))
+    }
+    let mut legacy = false;
+    let mut modern = false;
+    for f in frames {
+        let is_handshake = matches!(
+            f.method.as_deref(),
+            Some("initialize") | Some("notifications/initialized")
+        );
+        let is_discover = f.method.as_deref() == Some("server/discover");
+        legacy |= is_handshake;
+        modern |= is_discover;
+        if legacy && modern {
+            return Era::Mixed;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(&f.raw) else {
+            continue;
+        };
+        if value
+            .get("params")
+            .and_then(|p| p.get("clientInfo"))
+            .is_some()
+            || value
+                .get("result")
+                .and_then(|r| r.get("protocolVersion"))
+                .is_some()
+        {
+            legacy = true;
+        }
+        if meta(&value, "io.modelcontextprotocol/protocolVersion").is_some()
+            || meta(&value, "io.modelcontextprotocol/serverInfo").is_some()
+        {
+            modern = true;
+        }
+        if legacy && modern {
+            return Era::Mixed;
+        }
+    }
+    if modern { Era::Modern } else { Era::Legacy }
+}
+
+/// A 2026-07-28 MRTR retry: a brand-new request id carrying `inputResponses`
+/// (and echoing the server's opaque `requestState`). No ordinary request has
+/// these fields, so the test is field-driven rather than method-driven.
+pub fn is_mrtr_retry(row: &FrameRow) -> bool {
+    if row.kind != "request" {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(&row.raw) else {
+        return false;
+    };
+    let Some(params) = value.get("params") else {
+        return false;
+    };
+    params.get("inputResponses").is_some() || params.get("requestState").is_some()
+}
+
 /// Aggregated statistics for one session.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SessionStats {
@@ -168,6 +263,10 @@ pub struct SessionStats {
     pub dropped_records: i64,
     pub latency_p50_us: Option<i64>,
     pub latency_p95_us: Option<i64>,
+    /// Protocol era(s) observed in the capture (D-011).
+    pub era: Era,
+    /// Long-lived `subscriptions/listen` streams; excluded from latency.
+    pub listen_streams: usize,
     pub distinct_tools: Vec<String>,
     /// Per-tool runtime breakdown sorted by calls desc, then name.
     pub tool_stats: Vec<ToolStats>,
@@ -336,13 +435,39 @@ pub fn compute_stats_with(
     tokenizer: Tokenizer,
     projection: Projection,
 ) -> SessionStats {
+    // Long-lived streams (`subscriptions/listen`) keep one request open for
+    // minutes: their "latency" is stream lifetime, not call latency, so they
+    // stay out of every percentile.
+    let listen_requests: std::collections::HashSet<i64> = frames
+        .iter()
+        .filter(|f| {
+            f.method
+                .as_deref()
+                .is_some_and(|m| MethodClass::of(m) == MethodClass::Listen)
+        })
+        .map(|f| f.rowid)
+        .collect();
+    // MRTR retries are new request ids for one logical call: count them once.
+    let retry_requests: std::collections::HashSet<i64> = frames
+        .iter()
+        .filter(|f| is_mrtr_retry(f))
+        .map(|f| f.rowid)
+        .collect();
     let requests = frames.iter().filter(|f| f.kind == "request").count();
     let tool_calls = frames
         .iter()
         .filter(|f| f.method.as_deref() == Some("tools/call"))
+        .filter(|f| !retry_requests.contains(&f.rowid))
         .count();
     let errors = frames.iter().filter(|f| f.is_error).count();
-    let latencies: Vec<i64> = frames.iter().filter_map(|f| f.latency_us).collect();
+    let latencies: Vec<i64> = frames
+        .iter()
+        .filter(|f| {
+            f.request_id
+                .is_none_or(|rid| !listen_requests.contains(&rid))
+        })
+        .filter_map(|f| f.latency_us)
+        .collect();
 
     let mut tool_counts: BTreeMap<String, usize> = BTreeMap::new();
     for f in frames {
@@ -368,7 +493,9 @@ pub fn compute_stats_with(
             if let Some(name) = frame_tool_name(f) {
                 request_tool.insert(f.rowid, name.clone());
                 let agg = by_tool.entry(name).or_default();
-                agg.calls += 1;
+                if !retry_requests.contains(&f.rowid) {
+                    agg.calls += 1;
+                }
                 agg.payload_bytes += f.payload_bytes;
             }
         }
@@ -420,6 +547,8 @@ pub fn compute_stats_with(
         dropped_records: session.dropped_records,
         latency_p50_us: percentile(&latencies, 0.50),
         latency_p95_us: percentile(&latencies, 0.95),
+        era: detect_era(frames),
+        listen_streams: listen_requests.len(),
         distinct_tools: tool_counts.into_keys().collect(),
         tool_stats,
         manifest_snapshots: manifests.len(),
@@ -443,8 +572,13 @@ pub fn format_stats_text(s: &SessionStats) -> String {
     let mut out = String::new();
     out.push_str(&format!("{} ({})\n", s.server_name, s.uid));
     out.push_str(&format!(
-        "  frames={} requests={} tool_calls={} errors={} dropped={}\n",
-        s.frames, s.requests, s.tool_calls, s.errors, s.dropped_records
+        "  frames={} requests={} tool_calls={} errors={} dropped={} era={}\n",
+        s.frames,
+        s.requests,
+        s.tool_calls,
+        s.errors,
+        s.dropped_records,
+        s.era.as_str()
     ));
     match (s.latency_p50_us, s.latency_p95_us) {
         (Some(p50), Some(p95)) => {
@@ -455,6 +589,12 @@ pub fn format_stats_text(s: &SessionStats) -> String {
             ));
         }
         _ => out.push_str("  latency n/a (no paired responses)\n"),
+    }
+    if s.listen_streams > 0 {
+        out.push_str(&format!(
+            "  long-lived streams: {} (subscriptions/listen, excluded from latency)\n",
+            s.listen_streams
+        ));
     }
     if !s.tool_stats.is_empty() {
         for t in &s.tool_stats {
@@ -661,6 +801,101 @@ mod tests {
         assert_eq!(percentile(&[10], 0.5), Some(10));
         assert_eq!(percentile(&[40, 10, 30, 20], 0.5), Some(20));
         assert_eq!(percentile(&[40, 10, 30, 20], 0.95), Some(40));
+    }
+
+    #[test]
+    fn detects_protocol_era_from_frames() {
+        let legacy = frame_row(
+            0,
+            "request",
+            Some("initialize"),
+            None,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"old-client"}}}"#,
+            false,
+        );
+        let modern = frame_row(
+            0,
+            "request",
+            Some("tools/call"),
+            None,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#,
+            false,
+        );
+        assert_eq!(detect_era(std::slice::from_ref(&legacy)), Era::Legacy);
+        assert_eq!(detect_era(std::slice::from_ref(&modern)), Era::Modern);
+        assert_eq!(detect_era(&[legacy, modern]), Era::Mixed);
+        // No evidence: the pre-2026 default.
+        assert_eq!(detect_era(&[]), Era::Legacy);
+    }
+
+    #[test]
+    fn listen_streams_and_mrtr_retries_do_not_skew_stats() {
+        // One ordinary tool call (2ms), one MRTR retry round (4ms), and one
+        // long-lived subscriptions/listen stream (60s).
+        let call = frame_row(
+            0,
+            "request",
+            Some("tools/call"),
+            None,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask"}}"#,
+            false,
+        );
+        let mut call_resp = frame_row(
+            1,
+            "response",
+            None,
+            Some(2_000),
+            r#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"input_required"}}"#,
+            false,
+        );
+        call_resp.request_id = Some(call.rowid);
+        let retry = frame_row(
+            2,
+            "request",
+            Some("tools/call"),
+            None,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ask","inputResponses":{"q":{"action":"accept"}}}}"#,
+            false,
+        );
+        let mut retry_resp = frame_row(
+            3,
+            "response",
+            None,
+            Some(4_000),
+            r#"{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","content":[{"type":"text","text":"hi"}]}}"#,
+            false,
+        );
+        retry_resp.request_id = Some(retry.rowid);
+        let listen = frame_row(
+            4,
+            "request",
+            Some("subscriptions/listen"),
+            None,
+            r#"{"jsonrpc":"2.0","id":3,"method":"subscriptions/listen","params":{}}"#,
+            false,
+        );
+        let mut listen_end = frame_row(
+            5,
+            "response",
+            None,
+            Some(60_000_000),
+            r#"{"jsonrpc":"2.0","id":3,"result":{"resultType":"complete"}}"#,
+            false,
+        );
+        listen_end.request_id = Some(listen.rowid);
+
+        let frames = vec![call, call_resp, retry, retry_resp, listen, listen_end];
+        let stats = compute_stats(&session(), &frames, &[]);
+        assert_eq!(stats.tool_calls, 1, "an MRTR retry is one logical call");
+        assert_eq!(stats.listen_streams, 1);
+        assert_eq!(
+            stats.latency_p50_us,
+            Some(2_000),
+            "the listen stream is excluded from latency"
+        );
+        assert_eq!(stats.latency_p95_us, Some(4_000));
+        assert_eq!(stats.tool_stats[0].calls, 1);
+        assert_eq!(stats.tool_stats[0].latency_p95_us, Some(4_000));
     }
 
     #[test]
