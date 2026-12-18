@@ -622,8 +622,11 @@ fn cmd_replay(
 
 fn cmd_audit(query: Option<&str>, json: bool) -> Result<ExitCode> {
     let sessions = load_resolved(query)?;
-    let all_findings: Vec<Vec<mcpflight::rules::Finding>> =
+    let mut all_findings: Vec<Vec<mcpflight::rules::Finding>> =
         sessions.iter().map(audit_session).collect();
+    for (idx, finding) in mcpflight::rules::cross_server_shadowing(&sessions) {
+        all_findings[idx].push(finding);
+    }
     if json {
         let mut rows = Vec::new();
         for (s, findings) in sessions.iter().zip(&all_findings) {
@@ -634,6 +637,7 @@ fn cmd_audit(query: Option<&str>, json: bool) -> Result<ExitCode> {
                     "severity": f.severity,
                     "message": f.message,
                     "frame_seq": f.frame_seq,
+                    "owasp": f.owasp,
                 }));
             }
         }
@@ -641,8 +645,13 @@ fn cmd_audit(query: Option<&str>, json: bool) -> Result<ExitCode> {
     } else {
         for (s, findings) in sessions.iter().zip(&all_findings) {
             for f in findings {
+                let tag = f
+                    .owasp
+                    .as_deref()
+                    .map(|o| format!(" ({o})"))
+                    .unwrap_or_default();
                 println!(
-                    "[{}] {} {}: {}",
+                    "[{}] {}{tag} {}: {}",
                     f.severity.to_uppercase(),
                     f.rule,
                     s.session.uid,
