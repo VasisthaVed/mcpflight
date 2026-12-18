@@ -77,6 +77,10 @@ required-features = ["dev-fixture"]
 name = "http_proxy"
 required-features = ["dev-fixture"]
 
+[[test]]
+name = "cli_surfaces"
+required-features = ["dev-fixture"]
+
 [[bench]]
 name = "store_insert"
 harness = false

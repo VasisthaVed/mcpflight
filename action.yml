@@ -1,0 +1,29 @@
+name: mcpflight verify
+description: Drift-check a live MCP server against a recorded mcpflight session
+branding:
+  icon: activity
+  color: purple
+
+inputs:
+  session:
+    description: Session uid or unique prefix (from `mcpflight sessions`)
+    required: true
+  server-command:
+    description: Command that starts the MCP server, e.g. "npx -y @scope/server"
+    required: true
+  version:
+    description: mcpflight version to install when it is not already on PATH
+    default: "0.2.0"
+
+runs:
+  using: composite
+  steps:
+    - name: Install mcpflight
+      shell: bash
+      run: |
+        if ! command -v mcpflight >/dev/null 2>&1; then
+          cargo install mcpflight --version "${{ inputs.version }}" --locked
+        fi
+    - name: Verify the MCP server
+      shell: bash
+      run: mcpflight verify "${{ inputs.session }}" -- ${{ inputs.server-command }}
