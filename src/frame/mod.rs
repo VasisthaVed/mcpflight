@@ -86,6 +86,36 @@ impl MethodClass {
     }
 }
 
+/// Classification of `result.resultType` (2026-07-28).
+///
+/// A missing field means `complete`: servers from earlier revisions omit it
+/// and clients MUST treat it as complete. The value space is open-ended
+/// (extensions define their own, e.g. the tasks extension's `task`), so an
+/// unknown value is [`ResultTypeClass::Unrecognized`] - treated as invalid by
+/// the spec, but never rejected at parse time: capture preserves everything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResultTypeClass {
+    /// Ordinary final result (also the default when the field is absent).
+    Complete,
+    /// MRTR interim result: the client must answer `inputRequests` and retry.
+    InputRequired,
+    /// Tasks extension: the operation continues as a pollable task.
+    Task,
+    /// Extension-defined or invalid value.
+    Unrecognized(String),
+}
+
+impl ResultTypeClass {
+    pub fn of(result_type: Option<&str>) -> Self {
+        match result_type {
+            None | Some("complete") => Self::Complete,
+            Some("input_required") => Self::InputRequired,
+            Some("task") => Self::Task,
+            Some(other) => Self::Unrecognized(other.to_string()),
+        }
+    }
+}
+
 /// JSON-RPC request identifier. IDs are sender-scoped: a response pairs with
 /// the most recent unanswered request carrying the same ID in the opposite
 /// direction (see ARCHITECTURE §2.3).
@@ -412,5 +442,23 @@ mod tests {
         );
         // Unknown extension methods are preserved, never rejected.
         assert_eq!(MethodClass::of("x-vendor/do_thing"), MethodClass::Other);
+    }
+
+    #[test]
+    fn result_type_class_defaults_to_complete_and_flags_unknown() {
+        assert_eq!(ResultTypeClass::of(None), ResultTypeClass::Complete);
+        assert_eq!(
+            ResultTypeClass::of(Some("complete")),
+            ResultTypeClass::Complete
+        );
+        assert_eq!(
+            ResultTypeClass::of(Some("input_required")),
+            ResultTypeClass::InputRequired
+        );
+        assert_eq!(ResultTypeClass::of(Some("task")), ResultTypeClass::Task);
+        assert_eq!(
+            ResultTypeClass::of(Some("x-vendor/fancy")),
+            ResultTypeClass::Unrecognized("x-vendor/fancy".into())
+        );
     }
 }

@@ -2,13 +2,13 @@
 //! and the **context tax** — estimated tokens of tool definitions per
 //! server/tool, measured from captured `tools/list` payloads (D-016).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::frame::MethodClass;
+use crate::frame::{MethodClass, ResultTypeClass};
 use crate::store::{FrameRow, ManifestRow, Result, SessionRow, Store};
 
 /// Version of the context-tax counting method. Bump whenever the headline
@@ -249,6 +249,83 @@ pub fn is_mrtr_retry(row: &FrameRow) -> bool {
     params.get("inputResponses").is_some() || params.get("requestState").is_some()
 }
 
+/// One `taskId`'s continuation effect on the frame samples.
+#[derive(Default)]
+struct TaskChains {
+    /// Creation request rowid -> duration of the whole task chain.
+    creation_duration: HashMap<i64, i64>,
+    /// Poll request rowids, no longer independent latency samples.
+    poll_requests: HashSet<i64>,
+}
+
+/// A string at a JSON pointer in a stored frame, if present.
+fn json_str_at(raw: &str, pointer: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    value.pointer(pointer)?.as_str().map(str::to_string)
+}
+
+/// Reconstruct task-extension chains (2026-07-28 `io.modelcontextprotocol/tasks`).
+///
+/// A `tools/call` answering `resultType: "task"` starts an operation that
+/// continues through `tasks/get|update|cancel` rounds, all keyed by `taskId`.
+/// The chain is one logical operation: its duration runs from the creating
+/// request to the last poll response, and the polls are not independent
+/// samples. Chains without an observed creation request are left alone -
+/// we never invent a start we did not see.
+fn task_chains(frames: &[FrameRow]) -> TaskChains {
+    let mut out = TaskChains::default();
+    let ts_by_rowid: HashMap<i64, i64> = frames.iter().map(|f| (f.rowid, f.ts_us)).collect();
+    // taskId -> the request that created it.
+    let mut creation: HashMap<String, i64> = HashMap::new();
+    for f in frames {
+        if f.kind == "response"
+            && f.result_type.as_deref() == Some("task")
+            && let Some(task) = json_str_at(&f.raw, "/result/taskId")
+            && let Some(request) = f.request_id
+        {
+            creation.entry(task).or_insert(request);
+        }
+    }
+    if creation.is_empty() {
+        return out;
+    }
+    // Poll request rowid -> taskId (only for chains we saw start).
+    let mut poll_task: HashMap<i64, String> = HashMap::new();
+    for f in frames {
+        if f.kind == "request"
+            && MethodClass::of(f.method.as_deref().unwrap_or_default()) == MethodClass::Task
+            && let Some(task) = json_str_at(&f.raw, "/params/taskId")
+            && creation.contains_key(&task)
+        {
+            poll_task.insert(f.rowid, task);
+        }
+    }
+    let mut last_end: HashMap<&str, i64> = HashMap::new();
+    for f in frames {
+        if let Some(task) = f.request_id.and_then(|request| poll_task.get(&request))
+            && let Some(latency) = f.latency_us
+        {
+            let end = f.ts_us + latency;
+            let entry = last_end.entry(task.as_str()).or_insert(end);
+            *entry = (*entry).max(end);
+        }
+    }
+    for (task, request) in creation {
+        let Some(end) = last_end.get(task.as_str()).copied() else {
+            continue; // no poll observed: nothing to aggregate
+        };
+        let start = ts_by_rowid.get(&request).copied().unwrap_or(end);
+        out.creation_duration.insert(request, (end - start).max(0));
+        out.poll_requests.extend(
+            poll_task
+                .iter()
+                .filter(|(_, t)| **t == task)
+                .map(|(r, _)| *r),
+        );
+    }
+    out
+}
+
 /// Aggregated statistics for one session.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SessionStats {
@@ -267,6 +344,9 @@ pub struct SessionStats {
     pub era: Era,
     /// Long-lived `subscriptions/listen` streams; excluded from latency.
     pub listen_streams: usize,
+    /// Responses whose `resultType` is neither a core value nor a known
+    /// extension value - the spec treats them as invalid.
+    pub unrecognized_result_types: usize,
     pub distinct_tools: Vec<String>,
     /// Per-tool runtime breakdown sorted by calls desc, then name.
     pub tool_stats: Vec<ToolStats>,
@@ -453,6 +533,8 @@ pub fn compute_stats_with(
         .filter(|f| is_mrtr_retry(f))
         .map(|f| f.rowid)
         .collect();
+    // Task-extension chains collapse to one sample; polls are not independent.
+    let chains = task_chains(frames);
     let requests = frames.iter().filter(|f| f.kind == "request").count();
     let tool_calls = frames
         .iter()
@@ -460,13 +542,28 @@ pub fn compute_stats_with(
         .filter(|f| !retry_requests.contains(&f.rowid))
         .count();
     let errors = frames.iter().filter(|f| f.is_error).count();
+    let unrecognized_result_types = frames
+        .iter()
+        .filter(|f| {
+            matches!(
+                ResultTypeClass::of(f.result_type.as_deref()),
+                ResultTypeClass::Unrecognized(_)
+            )
+        })
+        .count();
     let latencies: Vec<i64> = frames
         .iter()
         .filter(|f| {
-            f.request_id
-                .is_none_or(|rid| !listen_requests.contains(&rid))
+            f.request_id.is_none_or(|rid| {
+                !listen_requests.contains(&rid) && !chains.poll_requests.contains(&rid)
+            })
         })
-        .filter_map(|f| f.latency_us)
+        .filter_map(|f| {
+            // A task-creating request is sampled once, as the whole chain.
+            f.request_id
+                .and_then(|rid| chains.creation_duration.get(&rid).copied())
+                .or(f.latency_us)
+        })
         .collect();
 
     let mut tool_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -508,7 +605,11 @@ pub fn compute_stats_with(
                     agg.errors += 1;
                 }
                 agg.payload_bytes += f.payload_bytes;
-                if let Some(lat) = f.latency_us {
+                let effective = f
+                    .request_id
+                    .and_then(|rid| chains.creation_duration.get(&rid).copied())
+                    .or(f.latency_us);
+                if let Some(lat) = effective {
                     agg.latencies.push(lat);
                 }
             }
@@ -549,6 +650,7 @@ pub fn compute_stats_with(
         latency_p95_us: percentile(&latencies, 0.95),
         era: detect_era(frames),
         listen_streams: listen_requests.len(),
+        unrecognized_result_types,
         distinct_tools: tool_counts.into_keys().collect(),
         tool_stats,
         manifest_snapshots: manifests.len(),
@@ -594,6 +696,12 @@ pub fn format_stats_text(s: &SessionStats) -> String {
         out.push_str(&format!(
             "  long-lived streams: {} (subscriptions/listen, excluded from latency)\n",
             s.listen_streams
+        ));
+    }
+    if s.unrecognized_result_types > 0 {
+        out.push_str(&format!(
+            "  unrecognized resultType values: {} (treated as invalid)\n",
+            s.unrecognized_result_types
         ));
     }
     if !s.tool_stats.is_empty() {
@@ -896,6 +1004,102 @@ mod tests {
         assert_eq!(stats.latency_p95_us, Some(4_000));
         assert_eq!(stats.tool_stats[0].calls, 1);
         assert_eq!(stats.tool_stats[0].latency_p95_us, Some(4_000));
+    }
+
+    #[test]
+    fn task_chains_aggregate_polls_into_one_operation() {
+        let create = frame_row(
+            0,
+            "request",
+            Some("tools/call"),
+            None,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"long_job"}}"#,
+            false,
+        );
+        let mut created = frame_row(
+            1,
+            "response",
+            None,
+            Some(1_000),
+            r#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"task","taskId":"T-1"}}"#,
+            false,
+        );
+        created.request_id = Some(create.rowid);
+        created.result_type = Some("task".into());
+        let poll1 = frame_row(
+            2,
+            "request",
+            Some("tasks/get"),
+            None,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{"taskId":"T-1"}}"#,
+            false,
+        );
+        let mut poll1_resp = frame_row(
+            3,
+            "response",
+            None,
+            Some(3_000),
+            r#"{"jsonrpc":"2.0","id":2,"result":{"taskId":"T-1","status":"working"}}"#,
+            false,
+        );
+        poll1_resp.request_id = Some(poll1.rowid);
+        let poll2 = frame_row(
+            4,
+            "request",
+            Some("tasks/get"),
+            None,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tasks/get","params":{"taskId":"T-1"}}"#,
+            false,
+        );
+        let mut poll2_resp = frame_row(
+            5,
+            "response",
+            None,
+            Some(1_000),
+            r#"{"jsonrpc":"2.0","id":3,"result":{"taskId":"T-1","status":"completed"}}"#,
+            false,
+        );
+        poll2_resp.request_id = Some(poll2.rowid);
+
+        let frames = vec![create, created, poll1, poll1_resp, poll2, poll2_resp];
+        let stats = compute_stats(&session(), &frames, &[]);
+        // One operation from t=0 to the last poll response end (5000+1000).
+        assert_eq!(
+            stats.latency_p50_us,
+            Some(6_000),
+            "polls are not independent samples"
+        );
+        assert_eq!(stats.tool_calls, 1);
+        assert_eq!(stats.tool_stats[0].name, "long_job");
+        assert_eq!(stats.tool_stats[0].calls, 1);
+        assert_eq!(
+            stats.tool_stats[0].latency_p50_us,
+            Some(6_000),
+            "the chain duration lands on the tool"
+        );
+    }
+
+    #[test]
+    fn unrecognized_result_type_values_are_counted() {
+        let mut odd = frame_row(
+            1,
+            "response",
+            None,
+            Some(1_000),
+            r#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"x-vendor/fancy"}}"#,
+            false,
+        );
+        odd.result_type = Some("x-vendor/fancy".into());
+        let normal = frame_row(
+            3,
+            "response",
+            None,
+            Some(1_000),
+            r#"{"jsonrpc":"2.0","id":2,"result":{"content":[]}}"#,
+            false,
+        );
+        let stats = compute_stats(&session(), &[odd, normal], &[]);
+        assert_eq!(stats.unrecognized_result_types, 1);
     }
 
     #[test]
