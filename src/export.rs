@@ -7,7 +7,7 @@
 //! them. The OTLP poster uses a raw `TcpStream` HTTP/1.1 request — no HTTP
 //! dependency for a loopback collector push.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::stats::{LoadedSession, frame_tool_name};
-use crate::store::{Result, sha256_hex};
+use crate::store::{FrameRow, Result, SessionRow, sha256_hex};
 
 /// JSONL transcript: one stored frame per line, in wire order.
 pub fn export_jsonl(loaded: &LoadedSession) -> String {
@@ -31,24 +31,121 @@ fn attr_string(key: &str, value: &str) -> Value {
     json!({ "key": key, "value": { "stringValue": value } })
 }
 
-/// Map a session's request frames to OTLP spans (one span per request,
-/// duration from its paired response when present).
-pub fn spans_for_session(loaded: &LoadedSession) -> Vec<Value> {
-    // request rowid -> its response row (latency lives on the response).
-    let mut latency_by_request: HashMap<i64, i64> = HashMap::new();
-    let mut error_by_request: HashMap<i64, bool> = HashMap::new();
+/// Transport attributes for the captured session: stdio is a pipe; the HTTP
+/// capture proxy speaks plain HTTP/1.1 over TCP to a local MCP endpoint.
+fn transport_attributes(session: &SessionRow) -> Vec<Value> {
+    if session.transport == "http" {
+        vec![
+            attr_string("network.transport", "tcp"),
+            attr_string("network.protocol.name", "http"),
+            attr_string("network.protocol.version", "1.1"),
+        ]
+    } else {
+        vec![attr_string("network.transport", "pipe")]
+    }
+}
+
+/// `params.name` for `prompts/get` (the semconv `gen_ai.prompt.name`).
+fn frame_prompt_name(row: &FrameRow) -> Option<String> {
+    if row.method.as_deref() != Some("prompts/get") {
+        return None;
+    }
+    let value: Value = serde_json::from_str(&row.raw).ok()?;
+    value
+        .get("params")
+        .and_then(|p| p.get("name"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// The request id as the semconv wants it: the plain string form
+/// (`1` -> `"1"`, `"abc"` -> `abc`), never the JSON-quoted storage form.
+fn rpc_id_text(row: &FrameRow) -> Option<String> {
+    let stored = row.rpc_id.as_deref()?;
+    match serde_json::from_str::<Value>(stored) {
+        Ok(Value::String(s)) => Some(s),
+        _ => Some(stored.to_string()),
+    }
+}
+
+/// What the paired response says about one request.
+#[derive(Default)]
+struct ReqOutcome {
+    latency_us: Option<i64>,
+    /// JSON-RPC error code (an `error` response).
+    error_code: Option<i64>,
+    error_message: Option<String>,
+    /// `result.isError: true` (the JSON-RPC call succeeded, the tool failed).
+    tool_is_error: bool,
+}
+
+fn outcomes(loaded: &LoadedSession) -> HashMap<i64, ReqOutcome> {
+    let mut map: HashMap<i64, ReqOutcome> = HashMap::new();
     for f in &loaded.frames {
-        if let Some(req) = f.request_id {
-            if let Some(lat) = f.latency_us {
-                latency_by_request.insert(req, lat);
-            }
-            if f.is_error {
-                error_by_request.insert(req, true);
+        let Some(req) = f.request_id else {
+            continue;
+        };
+        let outcome = map.entry(req).or_default();
+        if let Some(lat) = f.latency_us {
+            outcome.latency_us = Some(lat);
+        }
+        if f.is_error {
+            match f.error_code {
+                Some(code) => {
+                    outcome.error_code = Some(code);
+                    if let Ok(v) = serde_json::from_str::<Value>(&f.raw)
+                        && let Some(msg) = v.pointer("/error/message").and_then(Value::as_str)
+                    {
+                        outcome.error_message = Some(msg.to_string());
+                    }
+                }
+                None => outcome.tool_is_error = true,
             }
         }
     }
+    map
+}
 
-    let trace_id = &sha256_hex(&loaded.session.uid)[..32];
+/// W3C trace context carried in `params._meta` (unprefixed keys, SEP-414).
+/// Returns `(trace_id, parent_span_id)` when the header is well formed.
+fn trace_parent(row: &FrameRow) -> Option<(String, String)> {
+    let value: Value = serde_json::from_str(&row.raw).ok()?;
+    let header = value
+        .get("params")?
+        .get("_meta")?
+        .get("traceparent")?
+        .as_str()?;
+    let mut parts = header.split('-');
+    let _version = parts.next()?;
+    let trace_id = parts.next()?;
+    let span_id = parts.next()?;
+    let hex = |s: &str, len: usize| {
+        s.len() == len && s.chars().all(|c| c.is_ascii_hexdigit()) && s.chars().any(|c| c != '0')
+    };
+    if hex(trace_id, 32) && hex(span_id, 16) {
+        Some((trace_id.to_string(), span_id.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Map a session's request frames to OTLP spans (one span per request,
+/// duration from its paired response when present).
+///
+/// Each span models the **initiator** of the exchange (`mcp.client` per the
+/// OTel MCP semconv, kind CLIENT): for client->server requests that is the MCP
+/// client; for server-initiated ones (legacy sampling/roots) it is the MCP
+/// server. A wire tap measures the round trip from the sender, so the
+/// initiator's view is the one it can report honestly - the receiver-side
+/// `mcp.server` span needs in-process instrumentation to separate processing
+/// from transport.
+///
+/// When the request carries W3C trace context in `_meta`, the span joins the
+/// caller's trace (its parent is the caller's span); otherwise every span
+/// shares a per-session root trace id.
+pub fn spans_for_session(loaded: &LoadedSession) -> Vec<Value> {
+    let outcomes = outcomes(loaded);
+    let trace_root = &sha256_hex(&loaded.session.uid)[..32];
     let mut spans = Vec::new();
     for f in &loaded.frames {
         if f.kind != "request" {
@@ -56,24 +153,28 @@ pub fn spans_for_session(loaded: &LoadedSession) -> Vec<Value> {
         }
         let method = f.method.clone().unwrap_or_else(|| "unknown".to_string());
         let tool = frame_tool_name(f);
-        let span_name = match &tool {
-            Some(t) => format!("{method} {t}"),
-            None => method.clone(),
+        let prompt = frame_prompt_name(f);
+        let span_name = match (&tool, &prompt) {
+            (Some(t), _) => format!("{method} {t}"),
+            (None, Some(p)) => format!("{method} {p}"),
+            (None, None) => method.clone(),
         };
         let span_id_full = sha256_hex(&format!("{}:{}", loaded.session.uid, f.rowid));
         let span_id = &span_id_full[..16];
         let start_ns = (f.ts_us.saturating_mul(1000)) as u64;
-        let latency_us = latency_by_request.get(&f.rowid).copied().unwrap_or(0);
+        let outcome = outcomes.get(&f.rowid);
+        let latency_us = outcome.and_then(|o| o.latency_us).unwrap_or(0);
         let end_ns = start_ns + (latency_us.max(0) as u64) * 1000;
-        let is_error = error_by_request.get(&f.rowid).copied().unwrap_or(false);
+        let (trace_id, parent_span_id) = match trace_parent(f) {
+            Some((trace, parent)) => (trace, Some(parent)),
+            None => (trace_root.to_string(), None),
+        };
 
-        let mut attrs = vec![
-            attr_string("mcp.method.name", &method),
-            attr_string("network.transport", "stdio"),
-            attr_string("mcp.session.id", &loaded.session.uid),
-        ];
-        if let Some(rpc) = &f.rpc_id {
-            attrs.push(attr_string("jsonrpc.request.id", rpc));
+        let mut attrs = vec![attr_string("mcp.method.name", &method)];
+        attrs.extend(transport_attributes(&loaded.session));
+        attrs.push(attr_string("mcp.session.id", &loaded.session.uid));
+        if let Some(rpc) = rpc_id_text(f) {
+            attrs.push(attr_string("jsonrpc.request.id", &rpc));
         }
         if let Some(proto) = &loaded.session.protocol_version {
             attrs.push(attr_string("mcp.protocol.version", proto));
@@ -82,40 +183,191 @@ pub fn spans_for_session(loaded: &LoadedSession) -> Vec<Value> {
             attrs.push(attr_string("gen_ai.tool.name", t));
             attrs.push(attr_string("gen_ai.operation.name", "execute_tool"));
         }
-        if is_error {
-            attrs.push(attr_string("error.type", "tool_error"));
+        if let Some(p) = &prompt {
+            attrs.push(attr_string("gen_ai.prompt.name", p));
         }
 
-        // SPAN_KIND_SERVER for requests the server sent to the client
-        // (e.g. sampling/roots), SPAN_KIND_CLIENT for client-initiated ones.
-        let kind = if f.direction == "s2c" { 2 } else { 3 };
+        let mut status = None;
+        if let Some(o) = outcome {
+            if let Some(code) = o.error_code {
+                let code_text = code.to_string();
+                attrs.push(attr_string("rpc.status_code", &code_text));
+                attrs.push(attr_string("error.type", &code_text));
+                status = Some(json!({
+                    "code": 2,
+                    "message": o.error_message.clone().unwrap_or_else(|| format!("JSON-RPC error {code}")),
+                }));
+            } else if o.tool_is_error {
+                attrs.push(attr_string("error.type", "_OTHER"));
+                status = Some(json!({ "code": 2, "message": "tool error" }));
+            }
+        }
 
-        spans.push(json!({
+        let mut span = json!({
             "traceId": trace_id,
             "spanId": span_id,
             "name": span_name,
-            "kind": kind,
+            "kind": 3,
             "startTimeUnixNano": start_ns.to_string(),
             "endTimeUnixNano": end_ns.to_string(),
             "attributes": attrs,
-            "status": if is_error { json!({"code": 2, "message": "tool error"}) } else { json!({"code": 1}) }
-        }));
+        });
+        // Status is omitted on success: UNSET is the correct default and the
+        // semconv forbids instrumentation-set OK.
+        if let Some(status) = status {
+            span["status"] = status;
+        }
+        if let Some(parent) = parent_span_id {
+            span["parentSpanId"] = Value::String(parent);
+        }
+        spans.push(span);
     }
     spans
 }
 
-/// Build a full OTLP/JSON payload for one session.
+/// Resource attributes for a captured session: the captured server is the
+/// service, mcpflight is the telemetry producer. Session and protocol ids are
+/// span attributes, never resource attributes (semconv).
+fn resource_attributes(loaded: &LoadedSession) -> Vec<Value> {
+    let mut attrs = vec![
+        attr_string("service.name", &loaded.session.server_name),
+        attr_string("telemetry.sdk.name", "mcpflight"),
+        attr_string("telemetry.sdk.language", "rust"),
+        attr_string("telemetry.sdk.version", env!("CARGO_PKG_VERSION")),
+    ];
+    if let Some(info) = &loaded.session.server_info
+        && let Ok(value) = serde_json::from_str::<Value>(info)
+        && let Some(version) = value.get("version").and_then(Value::as_str)
+    {
+        attrs.push(attr_string("service.version", version));
+    }
+    attrs
+}
+
+/// Build a full OTLP/JSON traces payload for one session.
 pub fn otlp_payload(loaded: &LoadedSession) -> Value {
     json!({
         "resourceSpans": [{
-            "resource": { "attributes": [
-                attr_string("service.name", "mcpflight"),
-                attr_string("mcp.session.id", &loaded.session.uid),
-                attr_string("mcp.server.name", &loaded.session.server_name)
-            ]},
+            "resource": { "attributes": resource_attributes(loaded) },
             "scopeSpans": [{
                 "scope": { "name": "mcpflight", "version": env!("CARGO_PKG_VERSION") },
                 "spans": spans_for_session(loaded)
+            }]
+        }]
+    })
+}
+
+/// Histogram bucket boundaries in seconds, from the OTel MCP semconv.
+const DURATION_BUCKETS_S: [f64; 14] = [
+    0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
+];
+
+/// One OTLP/JSON histogram data point with the semconv bucket layout.
+fn histogram_point(attributes: Vec<Value>, samples_s: &[f64], start_ns: u64, end_ns: u64) -> Value {
+    let mut bucket_counts = vec![0u64; DURATION_BUCKETS_S.len() + 1];
+    for sample in samples_s {
+        let idx = DURATION_BUCKETS_S
+            .iter()
+            .position(|bound| sample <= bound)
+            .unwrap_or(DURATION_BUCKETS_S.len());
+        bucket_counts[idx] += 1;
+    }
+    json!({
+        "attributes": attributes,
+        "startTimeUnixNano": start_ns.to_string(),
+        "timeUnixNano": end_ns.to_string(),
+        "count": samples_s.len().to_string(),
+        "sum": samples_s.iter().sum::<f64>(),
+        "bucketCounts": bucket_counts.iter().map(u64::to_string).collect::<Vec<_>>(),
+        "explicitBounds": DURATION_BUCKETS_S,
+        "min": samples_s.iter().copied().fold(f64::INFINITY, f64::min),
+        "max": samples_s.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+    })
+}
+
+/// OTLP/JSON metrics payload for one session: the two client-side MCP
+/// histograms a tap can honestly observe. Server-side durations need
+/// in-process instrumentation - a tap cannot separate processing from
+/// transport - so they are deliberately not fabricated.
+pub fn metrics_payload(loaded: &LoadedSession) -> Value {
+    let outcomes = outcomes(loaded);
+    let started_us = loaded.session.started_at_us;
+    let ended_us = loaded.session.ended_at_us.unwrap_or_else(|| {
+        loaded
+            .frames
+            .last()
+            .map(|f| f.ts_us)
+            .unwrap_or(loaded.session.started_at_us)
+    });
+    let start_ns = started_us.max(0) as u64 * 1000;
+    let end_ns = ended_us.max(0) as u64 * 1000;
+
+    // Operation durations grouped by (method, tool, error.type).
+    let mut groups: BTreeMap<(String, Option<String>, Option<String>), Vec<f64>> = BTreeMap::new();
+    for f in &loaded.frames {
+        if f.kind != "request" {
+            continue;
+        }
+        let Some(outcome) = outcomes.get(&f.rowid) else {
+            continue;
+        };
+        let Some(latency_us) = outcome.latency_us else {
+            continue;
+        };
+        let method = f.method.clone().unwrap_or_else(|| "unknown".to_string());
+        let tool = frame_tool_name(f);
+        let error = outcome
+            .error_code
+            .map(|c| c.to_string())
+            .or_else(|| outcome.tool_is_error.then(|| "_OTHER".to_string()));
+        groups
+            .entry((method, tool, error))
+            .or_default()
+            .push(latency_us as f64 / 1_000_000.0);
+    }
+    let mut operation_points = Vec::new();
+    for ((method, tool, error), samples) in groups {
+        let mut attrs = vec![attr_string("mcp.method.name", &method)];
+        attrs.extend(transport_attributes(&loaded.session));
+        if let Some(t) = &tool {
+            attrs.push(attr_string("gen_ai.tool.name", t));
+            attrs.push(attr_string("gen_ai.operation.name", "execute_tool"));
+        }
+        if let Some(e) = &error {
+            attrs.push(attr_string("error.type", e));
+        }
+        if let Some(p) = &loaded.session.protocol_version {
+            attrs.push(attr_string("mcp.protocol.version", p));
+        }
+        operation_points.push(histogram_point(attrs, &samples, start_ns, end_ns));
+    }
+
+    let session_s = (ended_us - started_us).max(0) as f64 / 1_000_000.0;
+    let mut session_attrs = transport_attributes(&loaded.session);
+    if let Some(p) = &loaded.session.protocol_version {
+        session_attrs.push(attr_string("mcp.protocol.version", p));
+    }
+    let session_point = histogram_point(session_attrs, &[session_s], start_ns, end_ns);
+
+    json!({
+        "resourceMetrics": [{
+            "resource": { "attributes": resource_attributes(loaded) },
+            "scopeMetrics": [{
+                "scope": { "name": "mcpflight", "version": env!("CARGO_PKG_VERSION") },
+                "metrics": [
+                    {
+                        "name": "mcp.client.operation.duration",
+                        "description": "The duration of the MCP request or notification as observed on the sender from the time it was sent until the response or ack is received.",
+                        "unit": "s",
+                        "histogram": { "aggregationTemporality": 1, "dataPoints": operation_points }
+                    },
+                    {
+                        "name": "mcp.client.session.duration",
+                        "description": "The duration of the MCP session as observed on the MCP client.",
+                        "unit": "s",
+                        "histogram": { "aggregationTemporality": 1, "dataPoints": [session_point] }
+                    }
+                ]
             }]
         }]
     })
@@ -143,20 +395,14 @@ fn connect_with_timeout(host_port: &str) -> Result<TcpStream> {
     }
 }
 
-/// POST an OTLP JSON payload to a loopback collector over plain HTTP.
-/// Accepts `host:port`, `http://host:port`, or `http://host:port/path` where
-/// the host is `localhost` or a loopback IP literal (enforced, F-19).
-/// HTTPS and non-loopback hosts are rejected explicitly (no TLS stack and
-/// no plaintext egress by design in v0); use `--format otel` JSON export for
-/// remote backends.
-pub fn post_otlp(endpoint: &str, payload: &Value) -> Result<()> {
-    let (host_port, path) = parse_endpoint(endpoint)?;
+/// POST an OTLP JSON payload to `path` on the collector.
+fn post_json(host_port: &str, path: &str, payload: &Value) -> Result<()> {
     let body = payload.to_string();
     let request = format!(
         "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let mut stream = connect_with_timeout(&host_port)?;
+    let mut stream = connect_with_timeout(host_port)?;
     stream.set_write_timeout(Some(OTLP_IO_TIMEOUT))?;
     stream.set_read_timeout(Some(OTLP_IO_TIMEOUT))?;
     stream.write_all(request.as_bytes())?;
@@ -171,8 +417,32 @@ pub fn post_otlp(endpoint: &str, payload: &Value) -> Result<()> {
     if (200..300).contains(&code) {
         Ok(())
     } else {
-        Err(format!("OTLP collector returned HTTP {status}: {endpoint}").into())
+        Err(format!("OTLP collector returned HTTP {status}: {host_port}{path}").into())
     }
+}
+
+/// POST an OTLP JSON traces payload to a loopback collector over plain HTTP.
+/// Accepts `host:port`, `http://host:port`, or `http://host:port/path` where
+/// the host is `localhost` or a loopback IP literal (enforced, F-19).
+/// HTTPS and non-loopback hosts are rejected explicitly (no TLS stack and
+/// no plaintext egress by design in v0); use `--format otel` JSON export for
+/// remote backends.
+pub fn post_otlp(endpoint: &str, payload: &Value) -> Result<()> {
+    let (host_port, path) = parse_endpoint(endpoint)?;
+    post_json(&host_port, &path, payload)
+}
+
+/// POST an OTLP JSON metrics payload to the same collector; when the
+/// endpoint did not name a path, the default traces path is swapped for the
+/// metrics receiver.
+pub fn post_otlp_metrics(endpoint: &str, payload: &Value) -> Result<()> {
+    let (host_port, path) = parse_endpoint(endpoint)?;
+    let path = if path == "/v1/traces" {
+        "/v1/metrics".to_string()
+    } else {
+        path
+    };
+    post_json(&host_port, &path, payload)
 }
 
 fn parse_endpoint(endpoint: &str) -> Result<(String, String)> {
@@ -426,6 +696,11 @@ mod tests {
         let l = loaded();
         let spans = spans_for_session(&l);
         assert_eq!(spans.len(), 2);
+
+        // Success: status is omitted entirely (UNSET is the default and the
+        // semconv forbids instrumentation-set OK).
+        assert!(spans[0].get("status").is_none());
+
         let call = &spans[1];
         assert_eq!(call["name"], "tools/call echo");
         assert_eq!(call["status"]["code"], 2);
@@ -435,7 +710,14 @@ mod tests {
         assert!(keys.contains(&"gen_ai.tool.name"));
         assert!(keys.contains(&"mcp.protocol.version"));
         assert!(keys.contains(&"error.type"));
-        // OTLP payload wraps spans under resourceSpans.
+        let error_type = attrs
+            .iter()
+            .find(|a| a["key"] == "error.type")
+            .and_then(|a| a["value"]["stringValue"].as_str());
+        assert_eq!(error_type, Some("_OTHER"), "tool errors are not RPC errors");
+
+        // OTLP payload wraps spans under resourceSpans, session id is a span
+        // attribute - never a resource attribute.
         let payload = otlp_payload(&l);
         assert_eq!(
             payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
@@ -444,10 +726,14 @@ mod tests {
                 .len(),
             2
         );
+        let resource = payload["resourceSpans"][0]["resource"]["attributes"]
+            .as_array()
+            .unwrap();
+        assert!(!resource.iter().any(|a| a["key"] == "mcp.session.id"));
     }
 
     #[test]
-    fn span_kind_is_server_for_s2c_requests() {
+    fn span_kind_is_client_for_the_initiator_in_both_directions() {
         let mut l = loaded();
         l.frames.push(FrameRow {
             rowid: 5,
@@ -468,12 +754,86 @@ mod tests {
         });
         let spans = spans_for_session(&l);
         assert_eq!(spans.len(), 3);
-        // Client->server requests are CLIENT spans (3) ...
-        assert_eq!(spans[0]["kind"], 3);
-        assert_eq!(spans[1]["kind"], 3);
-        // ... server->client requests are SERVER spans (2).
-        assert_eq!(spans[2]["kind"], 2);
+        // semconv: the *initiator* emits `mcp.client` (kind CLIENT) even when
+        // the initiator is the MCP server (legacy server->client requests).
+        for span in &spans {
+            assert_eq!(span["kind"], 3);
+        }
         assert_eq!(spans[2]["name"], "sampling/createMessage");
+    }
+
+    #[test]
+    fn traceparent_in_meta_parents_the_span() {
+        let mut l = loaded();
+        l.frames[0].raw = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"traceparent":"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}}}"#.into();
+        let spans = spans_for_session(&l);
+        assert_eq!(spans[0]["traceId"], "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(spans[0]["parentSpanId"], "00f067aa0ba902b7");
+        // A span without trace context is a root of the per-session trace.
+        assert!(spans[1].get("parentSpanId").is_none());
+    }
+
+    #[test]
+    fn transport_attributes_follow_session_transport() {
+        let mut http = loaded();
+        http.session.transport = "http".into();
+        let spans = spans_for_session(&http);
+        let attrs = spans[0]["attributes"].as_array().unwrap();
+        let get = |key: &str| {
+            attrs
+                .iter()
+                .find(|a| a["key"] == key)
+                .and_then(|a| a["value"]["stringValue"].as_str())
+                .map(str::to_string)
+        };
+        assert_eq!(get("network.transport").as_deref(), Some("tcp"));
+        assert_eq!(get("network.protocol.name").as_deref(), Some("http"));
+
+        let stdio = loaded();
+        let spans = spans_for_session(&stdio);
+        assert!(
+            spans[0]["attributes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["key"] == "network.transport" && a["value"]["stringValue"] == "pipe")
+        );
+    }
+
+    #[test]
+    fn metrics_payload_follows_histogram_invariants() {
+        let l = loaded();
+        let payload = metrics_payload(&l);
+        let metrics = payload["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+            .as_array()
+            .unwrap();
+        let names: Vec<&str> = metrics.iter().filter_map(|m| m["name"].as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "mcp.client.operation.duration",
+                "mcp.client.session.duration"
+            ]
+        );
+        let mut operation_samples = 0u64;
+        for metric in metrics {
+            for point in metric["histogram"]["dataPoints"].as_array().unwrap() {
+                let bounds = point["explicitBounds"].as_array().unwrap().len();
+                let counts = point["bucketCounts"].as_array().unwrap();
+                assert_eq!(counts.len(), bounds + 1, "bucketCounts = bounds + 1");
+                let count: u64 = point["count"].as_str().unwrap().parse().unwrap();
+                let bucket_sum: u64 = counts
+                    .iter()
+                    .map(|c| c.as_str().unwrap().parse::<u64>().unwrap())
+                    .sum();
+                assert_eq!(count, bucket_sum, "count = sum(bucketCounts)");
+                if metric["name"] == "mcp.client.operation.duration" {
+                    operation_samples += count;
+                }
+            }
+        }
+        // Two paired requests (tools/list 2ms, tools/call 5ms) -> two samples.
+        assert_eq!(operation_samples, 2);
     }
 
     #[test]

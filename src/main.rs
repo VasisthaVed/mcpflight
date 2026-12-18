@@ -10,7 +10,9 @@ use std::process::ExitCode;
 use clap::{CommandFactory, Parser, Subcommand};
 
 use mcpflight::config;
-use mcpflight::export::{default_out_name, export_jsonl, otlp_payload, post_otlp};
+use mcpflight::export::{
+    default_out_name, export_jsonl, metrics_payload, otlp_payload, post_otlp, post_otlp_metrics,
+};
 use mcpflight::redact::RedactPolicy;
 use mcpflight::relay::{WrapOptions, wrap};
 use mcpflight::replay::serve_mock_with;
@@ -511,7 +513,8 @@ fn cmd_export(
             let payload = otlp_payload(&loaded);
             let n = otlp_span_count(&payload);
             post_otlp(endpoint, &payload)?;
-            eprintln!("mcpflight export: posted {n} spans to {endpoint}");
+            post_otlp_metrics(endpoint, &metrics_payload(&loaded))?;
+            eprintln!("mcpflight export: posted {n} spans and 2 metric histograms to {endpoint}");
         }
         other => {
             eprintln!("mcpflight export: unknown format '{other}' (expected jsonl|otel|otlp)");
