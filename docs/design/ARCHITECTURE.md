@@ -1,8 +1,10 @@
 # ARCHITECTURE.md - high-level and low-level design
 
-> Status: v0 design, fixed 2026-12-14 after `docs/research/06-fix-study.md` (topology, store
-> contention, replay safety). Backed by `docs/research/03-engineering-practices.md` (stack,
-> relay-vs-proxy decision, SQLite schema) and `docs/research/02-industry-messaging.md` (OTel).
+> Status: v0 design fixed 2026-12-14 after `docs/research/06-fix-study.md` (topology, store
+> contention, replay safety); refreshed 2026-12-18 for v0.2.0 (HTTP capture, live verify,
+> query/audit/init/prune shipped). Backed by `docs/research/03-engineering-practices.md`
+> (stack, relay-vs-proxy decision, SQLite schema) and
+> `docs/research/02-industry-messaging.md` (OTel).
 
 ## 1. High-level design (HLD)
 
@@ -32,7 +34,9 @@ flowchart LR
 1. **Transparency first.** The proxy relays bytes unchanged; recording is a side effect that
    must never alter or delay the protocol stream (bounded channel + drop counter).
 2. **stdout is sacred.** Only JSON-RPC frames go to stdout; every log goes to stderr.
-3. **Local-first, private by default.** No network listener in v0; content redacted by default.
+3. **Local-first, private by default.** Network surfaces are loopback-only and opt-in (the HTTP
+   capture proxy refuses non-loopback binds; OTLP export pushes only to a collector you name);
+   content is redacted by default.
 4. **OTel-native.** Our event model maps 1:1 to OTel MCP semconv (`mcp.method.name`,
    `gen_ai.tool.name`, `error.type`, `jsonrpc.request.id`, `network.transport`).
 5. **Facts, not verdicts.** v0 records and measures; scoring/rules come later on top of the
@@ -40,8 +44,11 @@ flowchart LR
 
 ### 1.3 v0 scope / non-goals
 
-In: stdio capture, SQLite store, stats, TUI, replay, JSONL export.
-Out: Streamable HTTP capture, blocking/enforcement, gateway routing, fleet/hosted mode.
+In (v0.2.0): stdio and Streamable HTTP capture (`wrap --` / `wrap --url`), SQLite store,
+stats/query/audit, TUI, mock replay and live verify, JSONL/OTel/OTLP export, init, prune,
+completions/man.
+Out: blocking/enforcement, gateway routing, fleet/hosted mode, config-file precedence
+(§2.8 - only `MCPFLIGHT_HOME` is read today).
 
 ### 1.4 Installation topology (per-server shim) - D-014
 
@@ -76,17 +83,23 @@ args = ["wrap", "--server-name", "filesystem", "--", "npx", "-y", "@modelcontext
 
 ```
 src/
-  main.rs            # entry, clap dispatch
-  cli/               # arg parsing per subcommand
-  relay/             # byte-faithful stdio pump (c2s, s2c)
-  frame/             # newline JSON-RPC parser, request/response pairing
-  store/             # SQLite writer task, queries, migrations
-  stats/             # p50/p95, error rates, token estimates
-  tui/               # ratatui app, views, keymap
-  replay/            # rmcp client replay engine
-  export/            # JSONL, fixtures, (later) OTLP
-  redact/            # default redaction policy
-  config/            # file + env precedence
+  main.rs            # entry, clap dispatch (inline command definitions)
+  lib.rs             # library root: module list, shared docs
+  frame/             # newline JSON-RPC parser, frame model
+  relay.rs           # byte-faithful stdio pump + Recorder (pairing, manifests)
+  http.rs            # loopback reverse proxy for Streamable HTTP (`wrap --url`)
+  store.rs           # SQLite writer, queries, schema versioning/migrations
+  stats.rs           # percentiles, per-tool stats, context tax, fleet loading
+  tui.rs             # ratatui app, views, keymap
+  replay.rs          # mock replay (recording served as the server)
+  verify.rs          # live verify: re-fire at the real server and diff
+  export.rs          # JSONL, OTel spans, OTLP push
+  rules.rs           # anomaly rules (`audit`) over recorded sessions
+  redact.rs          # default redaction policy + keyed placeholders
+  retention.rs       # prune policy
+  init.rs            # host-config editing (VS Code, Codex, ...)
+  tree.rs            # process-tree termination (Job Object / process group)
+  config.rs          # paths and env (`MCPFLIGHT_HOME`)
 ```
 
 ### 2.2 Capture path (sequence)
@@ -159,7 +172,7 @@ Two operations, never conflated:
   identical calls answered in recorded order; unknown calls get a JSON-RPC error. The real
   upstream is never contacted, so no side effects can occur. Used for CI gates
   (`--fail-on-error`, `--max-latency-ms`).
-- **`verify --live <session>` (opt-in, later):** re-fire recorded requests at the real
+- **`verify --live <session>` (opt-in, shipped):** re-fire recorded requests at the real
   upstream and diff responses, to detect cassette staleness. By default it *skips* tools
   whose recorded annotations lack `readOnlyHint: true`; mutating tools need
   `--allow-mutating`. Annotations are untrusted hints (MCP blog 2026-03-16) - they filter,

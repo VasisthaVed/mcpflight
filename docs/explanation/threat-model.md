@@ -14,23 +14,23 @@
 | Redaction config / policies | CLI flags, env | Low |
 
 Trust boundaries: (a) the MCP client↔mcpflight↔server pipe — mcpflight is
-*inside* it by design; (b) the local filesystem (session stores); (c) any
-future network surface (OTLP export push, HTTP capture) — none in v0 except
-the opt-in OTLP POST.
+*inside* it by design; (b) the local filesystem (session stores); (c) the two
+opt-in loopback network surfaces: OTLP export push and the HTTP capture
+reverse proxy (`wrap --url`).
 
 ## 2. Threats and mitigations
 
 | # | Threat | Mitigation | Residual risk |
 |---|---|---|---|
 | T1 | Secret in tool payload written to disk unredacted | `redacted` default: credential-key denylist + token-shape scrubbing (bearer, `sk-`, JWT, PEM, GitHub/AWS shapes) before insert; `--capture-content off` is explicit opt-in | Novel token shapes can slip through — redaction is a strong default, not a guarantee (documented in README) |
-| T2 | Captured store exfiltrated/read by another local user/process | Per-user home dir files; no daemon, no listener; user can inspect/purge (`export`, file deletion) | Same-user processes can read the DB — inherent to a local capture tool |
+| T2 | Captured store exfiltrated/read by another local user/process | Per-user home dir files; no daemon; user can inspect/purge (`export`, file deletion) | Same-user processes can read the DB — inherent to a local capture tool |
 | T3 | Log/probe output leaks into protocol stream (stdout corruption or disclosure to the model) | stdout reserved for frames in `wrap`; all diagnostics to stderr; integration test asserts byte-identical forwarding vs a direct run | A future `println!` regression — mitigated by review + e2e test |
 | T4 | Malicious/compromised MCP server lies in tool annotations to get auto-approved or live-replayed | Annotations treated as untrusted hints; live `verify` is opt-in and skips non-read-only tools by default (D-015) | User override `--allow-mutating` re-runs real calls — documented, flagged |
 | T5 | Replay of a recording executes side effects (send/delete/charge) | Mock replay is the default and *never contacts upstream*; live re-fire is a separate gated command | Recording itself may contain sensitive args — same handling as T1 |
 | T6 | OTLP export pushes span attributes (incl. session id) to a collector | Opt-in only; loopback HTTP endpoint default; stdout/stderr disclose before/after; span attributes exclude payloads by default | User pointing at a remote collector exfiltrates metadata — their choice, documented |
 | T7 | Resource exhaustion via huge frames / chatty server | Bounded recorder channel (drop+count, never stall); batched DB writes; frame payload recorded but forwarding unaffected | Dropped records under extreme load (counted and surfaced, never silent) |
 | T8 | Supply chain (crates, install scripts) | cargo-deny in CI (licenses/advisories/bans); lockfile committed; release binaries from tagged CI | First-party code is the attack surface until audited |
-| T9 | Future HTTP capture: DNS-rebinding / Host-header attacks on a local listener | Not in v0. When added: loopback-only bind + Host/Origin validation (the MCP Inspector RCE, CVE-2025-49596, is the cautionary tale) | — |
+| T9 | Local HTTP capture listener: DNS-rebinding / Host-header attacks | Loopback-only bind enforced in code (non-loopback listeners are refused); hop-by-hop headers filtered; the listener is a local capture tool with no auth | Same-machine processes can reach the listener while capturing — run it only for the capture you need (the MCP Inspector RCE, CVE-2025-49596, is the cautionary tale) |
 
 ## 3. Non-goals
 

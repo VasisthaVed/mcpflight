@@ -33,8 +33,13 @@ measured from captured traffic (D-016). It leads the README and `stats` output.
 | `mcpflight wrap -- <cmd>` | Run any MCP client/server command under capture |
 | `mcpflight stats [session]` | Aggregate numbers from recorded sessions |
 | `mcpflight tui [session]` | Live or recorded timeline in the terminal |
-| `mcpflight replay <session>` | Re-issue recorded requests upstream |
-| `mcpflight export <session>` | Emit JSONL / OTel / fixtures |
+| `mcpflight replay <session>` | Replay a recording as a mock server (no side effects) |
+| `mcpflight verify <session> -- <cmd>` | Drift-check: re-fire at the live server and diff |
+| `mcpflight query <session> --sql <q>` | Ad-hoc SQL over one session store |
+| `mcpflight audit [session]` | Heuristic tripwires over recorded traffic |
+| `mcpflight export <session>` | Emit JSONL / OTel / OTLP |
+| `mcpflight init` | Add `wrap` entries to host MCP configs |
+| `mcpflight prune` | Retention: delete old/size-capped stores |
 | `mcpflight sessions` | List recorded sessions |
 | `mcpflight doctor` | Check config, transport, permissions |
 
@@ -75,7 +80,8 @@ Never: "Something went wrong", "Error: unknown error", stack traces in the defau
 - A captured exchange is a **frame**; a run of frames is a **session**; paired traffic is a
   **call** (request + response).
 - Servers are named by their config key, tools by their MCP name (`server:tool`).
-- File formats: `.mcptrace` (JSONL, one frame per line), SQLite store `sessions.db`.
+- File formats: `.mcptrace` (JSONL, one frame per line); per-session SQLite stores
+  `<session-id>.db` under `~/.mcpflight/sessions/` (D-014).
 
 ## 7. Documentation language
 
@@ -87,6 +93,7 @@ estimate. Diagrams are Mermaid text, never screenshots of diagrams.
 
 - `NO_COLOR` respected; screen-reader-friendly plain mode `--plain`.
 - Content capture is `redacted` by default (secret-like keys and values masked).
-- The store is loopback-local only; no network listener in v0.
+- Network surfaces are loopback-only and opt-in: the HTTP capture proxy binds `127.0.0.1`
+  (non-loopback binds are refused) and OTLP export pushes to a collector you choose.
 - All recorded payloads are user-owned data: `mcpflight export` and `mcpflight purge` exist
   from day one.
